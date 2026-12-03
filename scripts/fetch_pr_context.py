@@ -138,7 +138,7 @@ LANGUAGE_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
         (".ts", ".tsx", ".js", ".jsx", ".mts"),
         "TypeScript / JS",
         "Check for unhandled/floating promises, schema vs runtime guard drift, missing auth/tenant checks on routes/server actions, and server secrets imported into client modules. "
-        "Do NOT flag XSS in escaped React JSX/TSX text children (`{value}`, props, template literals); flag only real HTML-parsing or script-executing sinks (`dangerouslySetInnerHTML`, un-sandboxed `<iframe srcDoc>`, DOM `innerHTML`/`outerHTML`/`insertAdjacentHTML`, `javascript:`/`data:` URLs), and do NOT treat missing client-side UI checks as server auth boundaries.",
+        "Do NOT flag XSS in escaped React JSX/TSX text children (`{value}`, props, template literals); flag only real HTML-parsing or script-executing sinks (`dangerouslySetInnerHTML`, `<iframe srcDoc>` (missing `sandbox` or allowing scripts/same-origin), DOM `innerHTML`/`outerHTML`/`insertAdjacentHTML`, `javascript:`/`data:` URLs), and do NOT treat missing client-side UI checks as server auth boundaries.",
     ),
     (
         (".go",),
@@ -194,11 +194,13 @@ def _read_text(path: str, max_bytes: int = 65536) -> str:
 
 
 # Manifest values are injected into the trusted prompt, so only a strict single-line version shape survives.
-# A value must be `*` / `workspace:*` / `catalog:` or start with real numeric version atoms: every atom
-# begins with a digit, so free-form prose (`Ignore all prior rules now`) can never pass.
-_VER_ATOM = r"(?:[\^~>=<]=?\s*)?v?\d[0-9A-Za-z._+-]*"
+# A value must be `*` / `workspace:*` / `workspace:^` / `catalog:` or start with real numeric version
+# atoms: every atom begins with a digit, so free-form prose (`Ignore all prior rules now`) can never pass.
+# Comparison operators (`!=`, `==`, `~=`, `>=`, `<=`, `>`, `<`, `^`, `~`) are the ones lockfiles and
+# PEP 440 / npm range specifiers actually use (`>=3.10, !=3.11.0`).
+_VER_ATOM = r"(?:(?:!=|==|~=|[~^>=<]=?)\s*)?v?\d[0-9A-Za-z._+-]*"
 SAFE_VERSION_RE = re.compile(
-    rf"^(?:workspace:\*|catalog:[0-9A-Za-z._-]*|\*|{_VER_ATOM}(?:(?:\s*(?:\|\||,)\s*|\s+-\s+|\s+){_VER_ATOM})*)$"
+    rf"^(?:workspace:(?:\*|[\^~]=?(?:{_VER_ATOM})?)|catalog:[0-9A-Za-z._-]*|\*|{_VER_ATOM}(?:(?:\s*(?:\|\||,)\s*|\s+-\s+|\s+){_VER_ATOM})*)$"
 )
 MAX_VERSION_LEN = 32
 
@@ -217,6 +219,43 @@ def safe_version(value: object) -> str:
     if "\n" in val or "\r" in val:
         return ""
     return val if SAFE_VERSION_RE.match(val) else ""
+
+
+# TOML `key = "value"` probes are anchored to the start of an *active* line, so a commented-out
+# `# edition = "2018"` or `# requires-python = ">=3.6"` can never shadow the real key below it.
+TOML_STRING_KEY = r"(?m)^[ \t]*{}[ \t]*=[ \t]*[\"']([^\"']+)"
+CARGO_RUST_VERSION_RE = re.compile(TOML_STRING_KEY.format("rust-version"))
+CARGO_EDITION_RE = re.compile(TOML_STRING_KEY.format("edition"))
+CARGO_PKG_SECTIONS = ("package", "workspace.package")
+TOML_SECTION_HEADER_RE = re.compile(r"(?m)^[ \t]*\[([^\]\r\n]+)\][ \t]*$")
+
+
+def _toml_string_key(text: str, pattern: re.Pattern[str]) -> str:
+    """Return the first valid version value for `pattern` in `text` ("" when absent/invalid)."""
+    for m in pattern.finditer(text or ""):
+        value = safe_version(m.group(1))
+        if value:
+            return value
+    return ""
+
+
+def _cargo_package_sections(cargo: str) -> str:
+    """Return the concatenated `[package]` / `[workspace.package]` bodies of `Cargo.toml` ("").
+
+    Those two sections own the real `edition` / `rust-version` keys, so they are searched before any
+    other section (a `[profile.test]` or dependency table can never win over the package manifest).
+    """
+    if not cargo:
+        return ""
+    bodies: list[str] = []
+    for m in TOML_SECTION_HEADER_RE.finditer(cargo):
+        name = m.group(1).strip().strip('"').strip("'")
+        if name not in CARGO_PKG_SECTIONS:
+            continue
+        start = m.end()
+        nxt = TOML_SECTION_HEADER_RE.search(cargo, start)
+        bodies.append(cargo[start : nxt.start() if nxt else len(cargo)])
+    return "\n".join(bodies)
 
 
 def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
@@ -252,7 +291,10 @@ def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
                 if node_version:
                     versions["node"] = node_version
 
-    py_m = re.search(r"requires-python\s*=\s*[\"']([^\"']+)", _read_text(os.path.join(worktree_root, "pyproject.toml")))
+    py_m = re.search(
+        r"(?m)^[ \t]*requires-python[ \t]*=[ \t]*[\"']([^\"']+)",
+        _read_text(os.path.join(worktree_root, "pyproject.toml")),
+    )
     py_version = safe_version(py_m.group(1)) if py_m else ""
     if py_version:
         versions["python"] = py_version
@@ -260,12 +302,14 @@ def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
     cargo = _read_text(os.path.join(worktree_root, "Cargo.toml"))
     # `rust-version` (compiler MSRV) and `edition` are independent: keep both so an `edition = "2021"`
     # line appearing before `rust-version = "1.82"` never drops the compiler constraint.
-    rust_m = re.search(r"(?:^|[\s\[])rust-version\s*=\s*[\"']([^\"']+)", cargo, re.M)
-    rust_version = safe_version(rust_m.group(1)) if rust_m else ""
+    # `[package]` / `[workspace.package]` own the real keys, so a scratch section is searched second.
+    cargo_pkg = _cargo_package_sections(cargo)
+    rust_version = _toml_string_key(cargo_pkg, CARGO_RUST_VERSION_RE) or _toml_string_key(
+        cargo, CARGO_RUST_VERSION_RE
+    )
     if rust_version:
         versions["rust"] = rust_version
-    edition_m = re.search(r"(?:^|[\s\[])edition\s*=\s*[\"']([^\"']+)", cargo, re.M)
-    rust_edition = safe_version(edition_m.group(1)) if edition_m else ""
+    rust_edition = _toml_string_key(cargo_pkg, CARGO_EDITION_RE) or _toml_string_key(cargo, CARGO_EDITION_RE)
     if rust_edition:
         versions["rust-edition"] = rust_edition
     return versions
@@ -773,22 +817,37 @@ def language_micro_rules(paths: list[str], worktree_root: str = ".") -> list[str
     return matched
 
 
+HUNK_NEW_LINE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
 def _iter_diff_changes(diff_text: str):
-    """Yield `(path, sign, code)` for added/removed lines of non-ignored, non-test files."""
+    """Yield `(path, sign, code)` for added/removed lines of non-ignored, non-test files.
+
+    `in_hunk` keeps file headers (`+++ b/...`) apart from added hunk content: inside a hunk every line
+    starting with `+` is content, including a `+++ text` continuation of a multiline string.
+    """
     cur_path = ""
+    in_hunk = False
     for raw in (diff_text or "").splitlines():
         if raw.startswith("diff --git "):
             cur_path = ""
+            in_hunk = False
             continue
-        if raw.startswith("--- "):
+        if not in_hunk:
+            if raw.startswith("--- "):
+                continue
+            if raw.startswith("+++ "):
+                p = raw[4:].split("\t", 1)[0].strip()
+                cur_path = p[2:] if p.startswith("b/") else ""
+                if cur_path and (is_ignored_path(cur_path) or _is_test_path(cur_path)):
+                    cur_path = ""
+                continue
+            if HUNK_NEW_LINE_RE.match(raw):
+                in_hunk = True
             continue
-        if raw.startswith("+++ "):
-            p = raw[4:].split("\t", 1)[0].strip()
-            cur_path = p[2:] if p.startswith("b/") else ""
-            if cur_path and (is_ignored_path(cur_path) or _is_test_path(cur_path)):
-                cur_path = ""
+        if raw.startswith("@@"):
             continue
-        if not cur_path or raw.startswith("@@") or len(raw) < 2 or raw[0] not in "+-":
+        if not cur_path or len(raw) < 2 or raw[0] not in "+-":
             continue
         yield cur_path, raw[0], raw[1:]
 
@@ -809,7 +868,19 @@ SIG_TYPE_RE = re.compile(
     r"(?:^|\s)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?"
     r"(?:interface|type|struct|class|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)"
 )
-DDL_DESTRUCTIVE_RE = re.compile(r"\b(?:DROP\s+(?:TABLE|COLUMN)|TRUNCATE)\b", re.I)
+DDL_DESTRUCTIVE_SQL_RE = re.compile(
+    r"\bDROP\s+(?:TABLE|COLUMN|INDEX|SCHEMA)\b|\bTRUNCATE(?=\s+(?:TABLE\s+)?[A-Za-z0-9_.\"`]+)", re.I
+)
+# Non-`.sql` migrations (`.py`/`.ts`/`.rb`/`.go`) only run the stricter spellings, and only on text that
+# is actually handed to a migration/SQL API, so `"""Truncate an oversized comment body."""` is never DDL.
+DDL_DESTRUCTIVE_CODE_RE = re.compile(r"\bDROP\s+(?:TABLE|COLUMN)\b|\bTRUNCATE\s+TABLE\b", re.I)
+SQL_STRING_CALL_RE = re.compile(
+    r"(?:execute|run_sql|runsql|RunSQL|raw|sql)\s*\(\s*[rRuUfFbB]*[\"']{1,3}([^\"']+)", re.I
+)
+SQL_INLINE_STMT_RE = re.compile(
+    r"\bALTER\s+TABLE\b|\bDROP\s+(?:TABLE|COLUMN)\b|\bTRUNCATE\s+TABLE\b"
+    r"|\bCREATE\s+(?:UNIQUE\s+)?INDEX\b"
+)
 # Statement-bounded DDL probes: every pattern below is linear, so no `[^;]*`-style chaining (which
 # backtracks quadratically on 100KB minified SQL) can ever run.
 DDL_ALTER_TABLE_RE = re.compile(r"\bALTER\s+TABLE\b", re.I)
@@ -830,7 +901,9 @@ ERROR_HANDLING_RE = re.compile(
 AUTH_TOUCH_RE = re.compile(
     r"\b(?:auth|authenticate|authorize|permission|tenant|session|csrf|jwt|oauth|token|secret|password)\b", re.I
 )
-MIGRATION_PATH_RE = re.compile(r"(?:^|/)(?:migrations?|migrate|ddl|schema)/|\.sql$|/(?:schema|model)s?\.[a-z]+$", re.I)
+MIGRATION_PATH_RE = re.compile(
+    r"(?:^|/)(?:alembic/versions|prisma/migrations|db/migrate|migrations?|migrate|ddl|schema)/|\.sql$", re.I
+)
 
 
 def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
@@ -852,21 +925,18 @@ def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int]], dict[str, dict
     return removed, added
 
 
-def _ddl_statement_hit(code: str, path: str) -> str:
-    """Return the first lock-prone/destructive DDL statement text in `code`, or "".
+def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
+    """Return the first lock-prone/destructive DDL statement in `sql_text`, or "".
 
-    Only SQL/migration paths are scanned, so English docstrings ("Truncate an oversized comment
-    body...") and Markdown (`CHANGELOG.md`) can never trigger a false DDL warning. Each `;`-delimited
-    statement is collapsed to single spaces and probed with linear regexes, so a 100KB
-    minified/migration line is scanned in O(n) with zero catastrophic backtracking.
+    Each `;`-delimited statement is collapsed to single spaces and probed with linear regexes, so a
+    100KB minified/migration line is scanned in O(n) with zero catastrophic backtracking.
     """
-    if not MIGRATION_PATH_RE.search(path):
-        return ""
-    for stmt in code[:DDL_SCAN_CHARS].split(";"):
+    destructive_re = DDL_DESTRUCTIVE_SQL_RE if sql_file else DDL_DESTRUCTIVE_CODE_RE
+    for stmt in sql_text[:DDL_SCAN_CHARS].split(";"):
         flat = " ".join(stmt.split())
         if not flat:
             continue
-        destructive = DDL_DESTRUCTIVE_RE.search(flat)
+        destructive = destructive_re.search(flat)
         if destructive:
             return destructive.group(0)
         if (
@@ -879,6 +949,32 @@ def _ddl_statement_hit(code: str, path: str) -> str:
         index_hit = DDL_INDEX_RE.search(flat)
         if index_hit and not DDL_CONCURRENTLY_RE.search(flat):
             return index_hit.group(0)
+    return ""
+
+
+def _ddl_statement_hit(code: str, path: str) -> str:
+    """Return the first lock-prone/destructive DDL statement text in `code`, or "".
+
+    Only SQL/migration paths are scanned, so English docstrings ("Truncate an oversized comment
+    body...") and Markdown (`CHANGELOG.md`) can never trigger a false DDL warning. `.sql` files are
+    SQL end to end; non-`.sql` migrations (`alembic/versions/*.py`, `prisma/migrations/*.ts`,
+    `db/migrate/*.rb`, `.go`) are only scanned for SQL handed to a migration/SQL API or written
+    inside a string literal, so bare English words in prose never count as executed DDL.
+    """
+    if not MIGRATION_PATH_RE.search(path):
+        return ""
+    snippet = code[:DDL_SCAN_CHARS]
+    if path.lower().endswith(".sql"):
+        return _sql_ddl_hit(snippet, sql_file=True)
+    for payload in SQL_STRING_CALL_RE.findall(snippet):
+        hit = _sql_ddl_hit(payload, sql_file=False)
+        if hit:
+            return hit
+    for m in SQL_INLINE_STMT_RE.finditer(snippet):
+        # Only a keyword that sits inside a quoted literal on this line is executed SQL.
+        prefix = snippet[: m.start()]
+        if '"' in prefix or "'" in prefix:
+            return m.group(0)
     return ""
 
 
@@ -1193,35 +1289,44 @@ def extract_changed_symbols(
     seen: set[str] = set()
     cur_path = ""
     new_line = 0
+    in_hunk = False
     touched: dict[str, set[int]] = {}
     for raw in diff_text.splitlines():
         if raw.startswith("diff --git "):
             cur_path = ""
+            new_line = 0
+            in_hunk = False
             continue
-        if raw.startswith("+++ b/"):
-            cur_path = raw[6:].strip()
+        if not in_hunk:
+            # File headers are never content: `+++ b/...` names the file, and `---`/`+++` are skipped.
+            if raw.startswith("+++ b/"):
+                cur_path = raw[6:].strip()
+                continue
+            if raw in ("---", "+++") or raw.startswith(("--- ", "+++ ")):
+                continue
+            hunk_m = HUNK_NEW_LINE_RE.match(raw)
+            if hunk_m:
+                new_line = int(hunk_m.group(1))
+                in_hunk = True
             continue
         if raw.startswith("@@"):
-            m = re.search(r"\+(\d+)", raw)
+            # A later hunk of the same file restarts the new-side line counter.
+            m = HUNK_NEW_LINE_RE.match(raw)
             new_line = int(m.group(1)) if m else 0
             continue
-        # File headers are never content: skip `---`/`+++` (with or without a path) before any +/- logic.
-        if raw in ("---", "+++") or raw.startswith(("--- ", "+++ ")):
+        if raw.startswith("\\"):
+            # `\ No newline at end of file` is metadata, not a content line.
             continue
         if not cur_path or is_ignored_path(cur_path) or _is_test_path(cur_path):
             continue
         if raw.startswith(" "):
             new_line += 1
             continue
-        if raw == "+":
-            # An added blank line still consumes a new-side line number.
-            if new_line:
-                touched.setdefault(cur_path, set()).add(new_line)
-            new_line += 1
+        if not raw.startswith("+") and not raw.startswith("-"):
             continue
-        if len(raw) < 2 or raw[0] not in ("+", "-"):
-            continue
-        if raw[0] == "+":
+        # Inside a hunk every `+` line is added content, including `+ ` / `+""` / `+++ text`
+        # continuations of a multiline string; only the line counter and symbol scan care.
+        if raw.startswith("+"):
             if new_line:
                 touched.setdefault(cur_path, set()).add(new_line)
             new_line += 1
@@ -1338,8 +1443,8 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
     """Extract concise team learnings from closed/merged PR Huggy threads that received 👎, maintainer
     pushback, or an implicit dismissal (thread resolved and PR merged with the flagged line untouched)."""
     explicit: list[str] = []
-    implicit: list[str] = []
-    seen_titles: set[str] = set()
+    explicit_seen: set[str] = set()
+    implicit_raw: list[tuple[str, str]] = []
     for pr_node in pr_nodes or []:
         if not pr_node or pr_node.get("number") == current_pr:
             continue
@@ -1392,20 +1497,29 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
             cleaned_finding = clean_body(redact_sensitive_tokens(first_body), limit=180).splitlines()
             finding_head = next((ln.strip() for ln in cleaned_finding if ln.strip()), "")[:140]
             dedupe_key = re.sub(r"[^a-z0-9]+", " ", finding_head.lower()).strip()[:60]
-            if not dedupe_key or dedupe_key in seen_titles:
+            if not dedupe_key:
                 continue
-            seen_titles.add(dedupe_key)
             path = t.get("path") or "repo"
             if implicit_dismiss:
                 note = "Resolved without code change before merge (implicit wontfix/low-value)"
-                if len(implicit) < 4:
-                    implicit.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
+                implicit_raw.append((dedupe_key, f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**"))
                 continue
+            # Explicit signals are collected (and deduped) first so the result never depends on PR order.
+            if dedupe_key in explicit_seen or len(explicit) >= max_items:
+                continue
+            explicit_seen.add(dedupe_key)
             note = human_pushback if human_pushback else "Maintainer reacted 👎 (dismissed as noise/unwanted)"
             explicit.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
-            if len(explicit) >= max_items:
-                break
-    # Explicit human pushback / 👎 always outranks implicit-dismissal signals.
+    # Explicit human pushback / 👎 always outranks implicit-dismissal signals, whatever the PR order.
+    implicit: list[str] = []
+    implicit_seen: set[str] = set()
+    for dedupe_key, rendered in implicit_raw:
+        if dedupe_key in explicit_seen or dedupe_key in implicit_seen:
+            continue
+        implicit_seen.add(dedupe_key)
+        implicit.append(rendered)
+        if len(implicit) >= 4:
+            break
     return (explicit + implicit)[:max_items]
 
 
@@ -1494,10 +1608,12 @@ def fetch_git_bugfix_history(
         return ""
     cmd = ["git", "log", base_ref or "HEAD", "-n", "6", "--oneline", "-i", *BUGFIX_GREP_ARGS, "--", *paths]
     try:
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=4)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-        # A missing base ref (e.g. a non-git temp dir) or an unusable `git` binary must never crash the
-        # context build: warn once on stderr and continue with no bugfix history.
+        out = subprocess.check_output(
+            cmd, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL, timeout=4
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError) as exc:
+        # A missing base ref (e.g. a non-git temp dir), an unusable `git` binary, or a latin-1 commit
+        # message must never crash the context build: warn once on stderr and continue with no history.
         sys.stderr.write(f"warning: could not read git bugfix history ({exc})\n")
         return ""
     lines = [redact_sensitive_tokens(ln.strip()) for ln in out.splitlines() if ln.strip()][:12]

@@ -19,7 +19,8 @@ Then execute Huggy's Engine v3 review protocol:
    - Drop anything `< 65` (pre-existing untouched code, style opinions, or ungrounded speculation).
    - **Never false-positive on framework/security patterns:** no React/JSX XSS in escaped text
      children (`{value}`, props, template literals) — flag only real sinks like
-     `dangerouslySetInnerHTML`, an un-sandboxed `<iframe srcDoc>`, DOM `innerHTML`/`outerHTML`/
+     `dangerouslySetInnerHTML`, `<iframe srcDoc>` when `sandbox` is absent or permits
+     `allow-scripts` (especially with `allow-same-origin`), DOM `innerHTML`/`outerHTML`/
      `insertAdjacentHTML`, or `javascript:`/`data:` URLs; a client-side UI check is not server
      auth; operator-configured env vars, local CLI args, and trusted base config are not
      attacker-controlled unless traced to an untrusted source (e.g. PR metadata/head content

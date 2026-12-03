@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ast
 import concurrent.futures
 import json
 import math
@@ -722,8 +721,16 @@ def demote_rest_to_low(rest: str) -> str:
 
 
 def _candidate_confidence(cand: dict) -> int:
-    """Read a candidate's Judge confidence (missing/invalid defaults to `80`, the keep threshold)."""
-    raw = cand.get("confidence", 80)
+    """Read a candidate's Judge confidence for ranking (missing/invalid falls back to `80`).
+
+    `_rank_confidence` holds the synthetic `70` used to rank candidates the Judge never decided on, so it
+    is read here (ranking only) and never reported as a real Judge confidence in `--json-out`.
+    """
+    raw = cand.get("confidence")
+    if raw is None:
+        raw = cand.get("_rank_confidence")
+    if raw is None:
+        return 80
     if isinstance(raw, bool):
         return 80
     try:
@@ -759,16 +766,23 @@ def apply_judge_decisions(candidates: list[dict], decisions_obj: dict | None) ->
             conf = 0 if isinstance(raw_conf, bool) else int(float(raw_conf))
         except (TypeError, ValueError):
             conf = 65
-        if isinstance(idx, int) and act in ("keep", "drop", "disarm_suggestion"):
+        if (
+            isinstance(idx, int)
+            and not isinstance(idx, bool)
+            and act in ("keep", "drop", "disarm_suggestion")
+        ):
             decision_by_idx[idx] = (act, conf)
 
     kept: list[dict] = []
     for i, c in enumerate(candidates):
         if i not in decision_by_idx:
-            # Missing decision from partial Judge output: demote to Low so unverified items never land inline under chill
+            # Missing decision from partial Judge output: demote to Low so unverified items never land inline
+            # under chill. `confidence` stays absent (reported as `null`) so no fabricated Judge verdict is
+            # published; `_rank_confidence` only feeds deterministic ordering.
             updated = dict(c)
             updated["severity"] = "low"
-            updated["confidence"] = 70
+            updated.pop("confidence", None)
+            updated["_rank_confidence"] = 70
             updated["rest"] = demote_rest_to_low(updated.get("rest") or "")
             kept.append(updated)
             continue
@@ -804,9 +818,18 @@ def extract_resolved_threads_summary(gql_data: dict) -> list[str]:
         path = t.get("path") or "unknown"
         ln = t.get("line") or t.get("originalLine") or "?"
         summary = fetch_pr_context.clean_body(c_nodes[0].get("body") or "", limit=300)
+        # An explicitly acknowledged thread ("Fixed in `sha`" / bot "Pushed `sha`") was addressed, not
+        # dismissed — same rule `fetch_pr_context.format_pr_context` applies.
+        acknowledged = any(
+            fetch_pr_context.FIXED_ACK_RE.match(
+                fetch_pr_context.clean_body(c.get("body") or "", limit=220).strip()
+            )
+            for c in c_nodes[1:]
+            if c
+        )
         # Three-state awareness: resolved *and* still pointing at unchanged code is a dismissal,
         # so the Judge must not re-nag it; resolved-but-outdated threads are superseded drafts.
-        if t.get("isResolved") and t.get("isOutdated") is False:
+        if t.get("isResolved") and t.get("isOutdated") is False and not acknowledged:
             label = "[RESOLVED — code unchanged / dismissed]"
         else:
             label = "[RESOLVED]"
@@ -1155,11 +1178,18 @@ def collect_diff_static_hints(
 ) -> str:
     """Run secret-free, read-only local syntax/lint probes and keep ONLY PR-diff-adjacent diagnostics.
 
-    Zero LLM tokens and zero third-party Python deps. Python syntax is validated with an in-process
-    `ast.parse` (the C parser executes no Python code, imports nothing from the PR tree, ignores
-    `sys.path`/`py_compile.py`/`sitecustomize.py`/`.pth`, and writes no `.pyc`). External probes use a
-    strictly scrubbed environment (`PATH`, `LANG`, `LC_ALL` only; `HOME`/`TMPDIR`/caches redirected into a
-    throwaway directory) and are refused entirely while the parent still holds live credentials.
+    Zero LLM tokens and zero third-party Python deps. Python syntax is validated in-process with
+    `compile(..., "exec", dont_inherit=True)` (it parses and byte-compiles in memory but executes no Python
+    code, imports nothing from the PR tree, ignores `sys.path`/`py_compile.py`/`sitecustomize.py`/`.pth`,
+    and writes no `.pyc`). External probes use a strictly scrubbed environment (`PATH`, `LANG`, `LC_ALL` only;
+    `HOME`/`TMPDIR`/caches redirected into a throwaway directory) and are refused entirely while the parent
+    still holds live credentials.
+
+    A custom `custom_lint_cmd` is PR-controlled shell, so it runs **only** inside the unprivileged `nobody`
+    sandbox; when that sandbox is unavailable on the host the command is skipped with a diagnostic instead of
+    falling back to the credential-holding `runner` user (where `/proc/<ppid>/environ` and `$HOME` state would
+    expose custom-named caller secrets). Trusted runner binaries (`ruff --isolated`, `actionlint`,
+    `shellcheck`) and the in-process compiler do not execute PR code and keep running when it is empty.
     Every probed path is resolved through `post_review.safe_worktree_file`, so symlink escapes are dropped
     and the canonical absolute `/...` argument can never be parsed as a command-line flag.
     """
@@ -1192,6 +1222,9 @@ def collect_diff_static_hints(
 
     safe_env: dict[str, str] = {}
     raw_chunks: list[str] = []
+    # Structured in-process diagnostics keep `path:line` verbatim, so a filename containing spaces
+    # (`src/bad name.py`) is never re-parsed out of free-form tool output.
+    structured_diags: list[tuple[str, int, str]] = []
 
     def _run(cmd: list[str], timeout: int) -> None:
         try:
@@ -1217,8 +1250,9 @@ def collect_diff_static_hints(
     wf_abs = [on_disk[p] for p in wf_files]
     sh_abs = [on_disk[p] for p in sh_files]
 
-    # In-process `ast.parse`: the C parser never executes PR code and never writes bytecode, so it is the
-    # one probe that is always safe to run from the credential-holding review process.
+    # In-process `compile()`: parses AND byte-compiles in memory (catching compile-time-only errors such as
+    # `return` outside a function, which `ast.parse` accepts) while never executing PR code and never writing
+    # bytecode, so it is the one probe that is always safe to run from the credential-holding review process.
     for rel in py_files:
         abs_path = on_disk[rel]
         try:
@@ -1229,10 +1263,9 @@ def collect_diff_static_hints(
         if len(raw_bytes) > STATIC_HINT_MAX_PY_BYTES:
             continue
         try:
-            ast.parse(raw_bytes, filename=rel)
+            compile(raw_bytes, rel, "exec", dont_inherit=True)
         except SyntaxError as exc:
-            line_no = exc.lineno or 1
-            raw_chunks.append(f"{rel}:{line_no}: SyntaxError: {exc.msg}")
+            structured_diags.append((rel, exc.lineno or 1, f"SyntaxError: {exc.msg}"))
         except (ValueError, MemoryError, RecursionError):
             continue
 
@@ -1263,7 +1296,12 @@ def collect_diff_static_hints(
                     env_kv = [f"{k}={v}" for k, v in sorted(safe_env.items())]
                     _run(["sudo", "-n", "-u", "nobody", "--", "env", *env_kv, "bash", "-c", lint_cmd], 20)
                 else:
-                    _run(["bash", "-lc", lint_cmd], 20)
+                    # Never fall back to the `runner` user: this process holds model/cloud credentials and
+                    # `$HOME` state, both readable from a custom-named PR-controlled command.
+                    sys.stderr.write(
+                        "[static-hints] Skipping custom review_lint_cmd: unprivileged 'nobody' sandbox is "
+                        "unavailable on this host.\n"
+                    )
             else:
                 # `--isolated`: auto-detected ruff never loads untrusted PR config files.
                 if py_abs and shutil.which("ruff", path=safe_env.get("PATH")):
@@ -1284,27 +1322,31 @@ def collect_diff_static_hints(
                         timeout=5,
                         env=safe_env,
                     )
-                except Exception:
-                    pass
-            shutil.rmtree(isolated_dir, ignore_errors=True)
+                except Exception as exc:
+                    sys.stderr.write(f"[static-hints] cleanup of {isolated_dir} failed: {exc}\n")
+            try:
+                shutil.rmtree(isolated_dir, ignore_errors=True)
+            except Exception as exc:
+                sys.stderr.write(f"[static-hints] cleanup of {isolated_dir} failed: {exc}\n")
 
     seen: set[tuple[str, int, str]] = set()
     hints: list[str] = []
-    for raw in raw_chunks:
-        for raw_path, line_no, msg in _parse_static_diagnostics(raw):
-            rel = _diag_path_to_rel(raw_path, worktree_root, rel_by_abs)
-            if rel not in on_disk:
-                continue
-            allowed = adjacent.get(rel)
-            if not allowed or line_no not in allowed:
-                continue
-            key = (rel, line_no, msg)
-            if key in seen:
-                continue
-            seen.add(key)
-            hints.append(f"- `{rel}:{line_no}` {msg}")
-            if len(hints) >= STATIC_HINT_MAX_LINES:
-                break
+    all_diags = [
+        *structured_diags,
+        *(diag for raw in raw_chunks for diag in _parse_static_diagnostics(raw)),
+    ]
+    for raw_path, line_no, msg in all_diags:
+        rel = _diag_path_to_rel(raw_path, worktree_root, rel_by_abs)
+        if rel not in on_disk:
+            continue
+        allowed = adjacent.get(rel)
+        if not allowed or line_no not in allowed:
+            continue
+        key = (rel, line_no, msg)
+        if key in seen:
+            continue
+        seen.add(key)
+        hints.append(f"- `{rel}:{line_no}` {msg}")
         if len(hints) >= STATIC_HINT_MAX_LINES:
             break
     return "\n".join(hints)[:STATIC_HINT_MAX_CHARS]
@@ -1378,6 +1420,13 @@ def collect_static_hints_step() -> int:
             diff_text = dfh.read()
     except OSError as exc:
         sys.stderr.write(f"[static-hints] Could not read diff file {diff_path}: {exc}\n")
+        # Honor the ``always writes the hints file`` contract so the review step never falls back to
+        # collecting hints in-process (with live model credentials in scope).
+        try:
+            with open(hints_path, "w", encoding="utf-8") as hfh:
+                hfh.write("")
+        except OSError as write_exc:
+            sys.stderr.write(f"[static-hints] Could not write {hints_path}: {write_exc}\n")
         return 0
     meta = {}
     try:
@@ -1523,10 +1572,24 @@ def main() -> int:
         )
         decisions = extract_json_object(judge_raw) if judge_raw else None
         if decisions and isinstance(decisions.get("decisions"), list):
+            # A truncated/partial Judge answer must never masquerade as full coverage: any candidate without
+            # an integer decision index marks the whole review as partial.
+            decided_indices = {
+                d.get("index")
+                for d in decisions["decisions"]
+                if isinstance(d, dict)
+                and isinstance(d.get("index"), int)
+                and not isinstance(d.get("index"), bool)
+                and (d.get("action") or "keep").strip().lower() in ("keep", "drop", "disarm_suggestion")
+            }
+            missing_any = any(idx not in decided_indices for idx in range(len(cands)))
             before_n = len(cands)
             filtered = apply_judge_decisions(cands, decisions)
             print(f"[judge] Kept {len(filtered)}/{before_n} findings.")
-            return filtered, False
+            if missing_any:
+                undecided = sum(1 for idx in range(len(cands)) if idx not in decided_indices)
+                print(f"[judge] {undecided} candidate(s) had no Judge decision; marking partial coverage.")
+            return filtered, missing_any
         return cands, True
 
     review_out_path = os.path.join(temp, "review.md")

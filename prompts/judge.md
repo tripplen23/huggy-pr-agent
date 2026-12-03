@@ -70,9 +70,10 @@ confidence before truncation, so a precisely scored real bug always outranks a m
    as an automatic pass if a concrete bug or security flaw is demonstrated).
 9. **Framework, version & security false-positive precedents:**
    - **XSS in escaped React/JSX/TSX text children** (`.tsx` / `.jsx`, `{value}`, props,
-     template literals) when none of the real sinks is used: `dangerouslySetInnerHTML`, an
-     un-sandboxed `<iframe srcDoc>`, DOM `innerHTML` / `outerHTML` / `insertAdjacentHTML`,
-     `eval`, or a `javascript:` / `data:` URL.
+     template literals) when none of the real sinks is used: `dangerouslySetInnerHTML`,
+     `<iframe srcDoc>` when `sandbox` is absent or permits `allow-scripts` (especially with
+     `allow-same-origin`), DOM `innerHTML` / `outerHTML` / `insertAdjacentHTML`, `eval`, or a
+     `javascript:` / `data:` URL.
    - **Missing auth/permission enforcement in client-side browser code:** auth boundaries
      live on the server/API; a hidden button, disabled form, or client-side redirect is not
      an auth finding. Require a concrete server handler that actually skips the check.

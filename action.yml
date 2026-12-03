@@ -250,6 +250,7 @@ runs:
       shell: bash
       env:
         PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         # Credential-free by construction: no VCS token, no model API key, no GCP service account here.
@@ -257,34 +258,67 @@ runs:
         # `pi-action-pristine` is never left root-owned/read-only, and no staging copy survives, even
         # when `--collect-hints` fails hard. `$HOME` permissions are never mutated: on a persistent
         # self-hosted runner that would open every future job's home directory to `nobody`.
+        # Restoring the trusted scripts is STRICT: if `$RUNNER_TEMP/pi-action` cannot be re-staged from a
+        # trusted source the step fails instead of reviewing with unverified scripts.
         lint_ws=""
         cleanup_hints() {
+          rc=$?
           if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
             command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
             chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
             rm -rf "$RUNNER_TEMP/pi-action"
             mkdir -p "$RUNNER_TEMP/pi-action"
-            cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/"
+            ap=""
+            ws=""
+            [ -n "${ACTION_PATH:-}" ] && [ -d "$ACTION_PATH" ] && ap=$(cd "$ACTION_PATH" 2>/dev/null && pwd -P || true)
+            [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ] && ws=$(cd "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P || true)
+            is_local_action="yes"
+            if [ -n "$ap" ] && [ -d "$ap/scripts" ]; then
+              case "$ap/" in
+                "${ws:-/}/"*) is_local_action="yes" ;;
+                *) [ -n "$ws" ] && is_local_action="no" ;;
+              esac
+            fi
+            if [ "$is_local_action" = "no" ]; then
+              # An external action source (`uses: org/action@ref`) is the authoritative copy and is never
+              # writable by the lint step, so re-stage directly from it.
+              cp -R "$ap/scripts" "$ap/prompts" "$RUNNER_TEMP/pi-action/" \
+                || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from $ap" >&2; exit 1; }
+            else
+              # `uses: ./` or nested local action: the action path lives inside the PR checkout, so the
+              # pre-checkout pristine snapshot is the only trustworthy source (`review_lint_cmd` only ever
+              # runs as `nobody`, which cannot write `pi-action-pristine`).
+              cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/" \
+                || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from pi-action-pristine" >&2; exit 1; }
+            fi
             rm -rf "$RUNNER_TEMP/pi-action-pristine"
           fi
           [ -n "$lint_ws" ] && rm -rf "$lint_ws" 2>/dev/null || true
+          exit "$rc"
         }
         trap cleanup_hints EXIT
-        if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
-          sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
-          # Stage a throwaway worktree under `/tmp` (01777, world-traversable) with `.git` stripped so
-          # the `sudo -n -u nobody` probe can read the sources without ever needing `$HOME` (0750),
-          # `$RUNNER_TEMP`, or `.git`.
-          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX)
-          cp -a . "$lint_ws/"
-          rm -rf "$lint_ws/.git"
-          chmod -R a+rX "$lint_ws"
-          (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints)
-        else
-          python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints
-          git checkout -- . 2>/dev/null || true
-          git clean -ffd -q 2>/dev/null || true
-        fi
+        # Optional hint collection NEVER aborts the review: a full `/tmp`, a failing `mktemp`/`cp -a`, or a
+        # non-zero `--collect-hints` degrades to an empty hints file and the review runs hint-free.
+        {
+          if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
+            sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+            # Stage a throwaway worktree under `/tmp` (01777, world-traversable) with `.git` stripped so
+            # the `sudo -n -u nobody` probe can read the sources without ever needing `$HOME` (0750),
+            # `$RUNNER_TEMP`, or `.git`.
+            lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX)
+            cp -a . "$lint_ws/"
+            rm -rf "$lint_ws/.git"
+            chmod -R a+rX "$lint_ws"
+            (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints)
+          else
+            python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints
+            git checkout -- . 2>/dev/null || true
+            git clean -ffd -q 2>/dev/null || true
+          fi
+        } || {
+          echo "warning: static hint collection failed; continuing without hints" >&2
+          : > "$RUNNER_TEMP/static-hints.md"
+        }
 
     - name: Run Pi (bundle finders)
       if: steps.gate_review.outputs.go == 'true'
@@ -362,9 +396,10 @@ runs:
         import os
         rp = os.path.join(os.environ["RUNNER_TEMP"], "review.md")
         p = open(rp, encoding="utf-8").read()
-        if "Judge pass interrupted" not in p:
+        lines = p.splitlines()
+        # Line-anchored banner detection: prose in a quoted finder comment can never suppress this warning.
+        if not any(ln.strip().startswith("> ⚠️ **Judge pass interrupted") for ln in lines):
             note = "\n> ⚠️ **Judge pass interrupted (partial coverage):** publishing unverified finder candidates from `--phase find`.\n"
-            lines = p.splitlines()
             insert_at = 0
             for i, ln in enumerate(lines):
                 if ln.startswith("**Effort:**") or ln.startswith("**Verdict:**"):
@@ -517,39 +552,67 @@ runs:
       shell: bash
       env:
         PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         # Same credential-free, pre-checkout pristine script restoration as the `pull_request` flow:
         # ownership/write bits are restored and both `pi-action-pristine` and the `/tmp` staging copy
         # are cleaned up by an EXIT trap even when `--collect-hints` fails, and `$HOME` is never chmodded.
+        # Hint collection itself is optional and never fatal; restoring trusted scripts is strict.
         rm -f "$RUNNER_TEMP/static-hints.md"
         lint_ws=""
         cleanup_hints() {
+          rc=$?
           if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
             command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
             chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
             rm -rf "$RUNNER_TEMP/pi-action"
             mkdir -p "$RUNNER_TEMP/pi-action"
-            cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/"
+            ap=""
+            ws=""
+            [ -n "${ACTION_PATH:-}" ] && [ -d "$ACTION_PATH" ] && ap=$(cd "$ACTION_PATH" 2>/dev/null && pwd -P || true)
+            [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ] && ws=$(cd "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P || true)
+            is_local_action="yes"
+            if [ -n "$ap" ] && [ -d "$ap/scripts" ]; then
+              case "$ap/" in
+                "${ws:-/}/"*) is_local_action="yes" ;;
+                *) [ -n "$ws" ] && is_local_action="no" ;;
+              esac
+            fi
+            if [ "$is_local_action" = "no" ]; then
+              # External action source: authoritative and untouchable by the lint step.
+              cp -R "$ap/scripts" "$ap/prompts" "$RUNNER_TEMP/pi-action/" \
+                || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from $ap" >&2; exit 1; }
+            else
+              # `uses: ./` or nested local action: the pre-checkout pristine snapshot is the only trustworthy source.
+              cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/" \
+                || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from pi-action-pristine" >&2; exit 1; }
+            fi
             rm -rf "$RUNNER_TEMP/pi-action-pristine"
           fi
           [ -n "$lint_ws" ] && rm -rf "$lint_ws" 2>/dev/null || true
+          exit "$rc"
         }
         trap cleanup_hints EXIT
-        if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
-          sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
-          # World-traversable throwaway worktree under `/tmp` with `.git` stripped: the `nobody` probe
-          # never needs to traverse `$HOME`, `$RUNNER_TEMP`, or `.git`.
-          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX)
-          cp -a . "$lint_ws/"
-          rm -rf "$lint_ws/.git"
-          chmod -R a+rX "$lint_ws"
-          (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints)
-        else
-          python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints
-          git checkout -- . 2>/dev/null || true
-          git clean -ffd -q 2>/dev/null || true
-        fi
+        {
+          if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
+            sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+            # World-traversable throwaway worktree under `/tmp` with `.git` stripped: the `nobody` probe
+            # never needs to traverse `$HOME`, `$RUNNER_TEMP`, or `.git`.
+            lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX)
+            cp -a . "$lint_ws/"
+            rm -rf "$lint_ws/.git"
+            chmod -R a+rX "$lint_ws"
+            (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints)
+          else
+            python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints
+            git checkout -- . 2>/dev/null || true
+            git clean -ffd -q 2>/dev/null || true
+          fi
+        } || {
+          echo "warning: static hint collection failed; continuing without hints" >&2
+          : > "$RUNNER_TEMP/static-hints.md"
+        }
 
     - name: Run Pi (command)
       id: fix

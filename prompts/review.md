@@ -56,8 +56,9 @@ Rules of engagement:
 - **Framework & security precision (no false positives):**
   - Never flag XSS in escaped React/JSX/TSX text children (`{value}`, props, template
     literals) — those are HTML-escaped. Do flag genuine HTML-parsing or script-executing
-    sinks: `dangerouslySetInnerHTML`, an un-sandboxed `<iframe srcDoc>`, DOM `innerHTML` /
-    `outerHTML` / `insertAdjacentHTML`, `eval`, or a `javascript:` / `data:` URL sink.
+    sinks: `dangerouslySetInnerHTML`, `<iframe srcDoc>` when `sandbox` is absent or permits
+    `allow-scripts` (especially with `allow-same-origin`), DOM `innerHTML` / `outerHTML` /
+    `insertAdjacentHTML`, `eval`, or a `javascript:` / `data:` URL sink.
   - Never treat a client-side browser check (hidden button, disabled form, client
     redirect) as proof that server auth/permission enforcement is missing — auth
     boundaries live on the server/API; flag the server handler or name the missing
