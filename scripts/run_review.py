@@ -9,8 +9,10 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +60,24 @@ SELF_RETRACTION_RE = re.compile(
     r"\b(?:wait,\s+actually|on second thought,\s+(?:this|it)\s+is\s+(?:safe|fine|already)|actually,\s+looking closer,\s+(?:this|there)\s+is\s+no)\b",
     re.I,
 )
+
+
+# Strict allowlist for local static-analysis subprocesses: ZERO tokens, keys, or credentials.
+# `HOME`, `TMPDIR`, `RUNNER_TEMP`, and the tool cache vars are NOT inherited: they are redirected into a
+# throwaway directory per call so `$RUNNER_TEMP/pi-gcp-sa-*.json` and `$HOME/.config/gcloud` are unreachable.
+STATIC_HINT_ENV_KEYS = ("PATH", "LANG", "LC_ALL")
+STATIC_HINT_ISOLATED_ENV_KEYS = ("HOME", "TMPDIR", "XDG_CACHE_HOME", "RUFF_CACHE_DIR", "PYTHONDONTWRITEBYTECODE")
+STATIC_HINT_ADJACENT_LINES = 3
+STATIC_HINT_MAX_LINES = 12
+STATIC_HINT_MAX_CHARS = 2000
+SCOPE_HEADER_RE = re.compile(
+    r"^\s*(?:async\s+def|def|func|function|export|pub\s+fn|fn|class)\b"
+)
+DIAG_LINE_RE = re.compile(
+    r"^(?P<path>[^\s*?\"<>|]+?):(?P<line>\d+)(?::(?P<col>\d+))?[:,]?\s+(?P<msg>\S.*)$"
+)
+PYCOMPILE_FILE_RE = re.compile(r'File "(?P<path>[^"]+)", line (?P<line>\d+)')
+ERROR_LINE_RE = re.compile(r"^[A-Za-z_]*(?:Error|Exception):\s*")
 
 
 SOURCE_CODE_EXTS = (
@@ -198,15 +218,49 @@ def rank_bundles_by_risk(
     return [b for _, b in sorted(enumerate(bundles), key=bundle_score)]
 
 
+def infer_model_family(model_id: str) -> str:
+    """Map a `provider/model` id to a coarse model family so we can invert same-family review bias."""
+    raw = (model_id or "").strip()
+    low = raw.lower()
+    if not low:
+        return ""
+    if "claude" in low or "anthropic" in low:
+        return "anthropic"
+    if any(tag in low for tag in ("gpt", "o1", "o3", "o4", "codex", "openai")):
+        return "openai"
+    if "gemini" in low or "vertex" in low:
+        return "google"
+    return raw.split("/")[0].lower() if "/" in raw else ""
+
+
 def select_worker_candidates(
     bundle_idx: int,
     primary_model: str,
     wingman_model: str,
     fallback_model: str,
+    ai_author_family: str = "",
 ) -> tuple[str, list[str]]:
-    """Assign Bundle 0 (highest-risk) across all lenses to `primary_model` (Lead), and sibling bundles to `wingman_model`."""
+    """Assign Bundle 0 (highest-risk) across all lenses to `primary_model` (Lead), and sibling bundles to `wingman_model`.
+
+    When the PR was authored by an AI model in the same family as the configured Lead, invert the
+    Lead slot so the highest-risk bundle is reviewed by a different family first (self-preference bias).
+    """
     clean_wingman = (wingman_model or "").strip()
+    author_family = (ai_author_family or "").strip().lower()
+    primary_family = infer_model_family(primary_model)
+    wingman_family = infer_model_family(clean_wingman)
     is_lead = (bundle_idx == 0) or not clean_wingman or clean_wingman == primary_model
+    invert_lead = (
+        bool(author_family)
+        and bool(clean_wingman)
+        and bool(primary_family)
+        and primary_family == author_family
+        and bool(wingman_family)
+        and wingman_family != author_family
+    )
+    if invert_lead and is_lead:
+        inverted = [m for m in dict.fromkeys((clean_wingman, primary_model, fallback_model)) if m]
+        return "lead-inverted", inverted
     if is_lead:
         return "lead", [m for m in (primary_model, primary_model, fallback_model) if m]
     return "wingman", [m for m in (clean_wingman, clean_wingman, fallback_model) if m]
@@ -649,6 +703,17 @@ def demote_rest_to_low(rest: str) -> str:
     return f"Low · {rest}" if rest else "Low · Minor issue"
 
 
+def _candidate_confidence(cand: dict) -> int:
+    """Read a candidate's Judge confidence (missing/invalid defaults to `80`, the keep threshold)."""
+    raw = cand.get("confidence", 80)
+    if isinstance(raw, bool):
+        return 80
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return 80
+
+
 def apply_judge_decisions(candidates: list[dict], decisions_obj: dict | None) -> list[dict]:
     """Filter, confidence-gate (`>=80` inline, `65..79` demoted to Low), and disarm candidates."""
     if not decisions_obj or not isinstance(decisions_obj.get("decisions"), list):
@@ -674,6 +739,7 @@ def apply_judge_decisions(candidates: list[dict], decisions_obj: dict | None) ->
             # Missing decision from partial Judge output: demote to Low so unverified items never land inline under chill
             updated = dict(c)
             updated["severity"] = "low"
+            updated["confidence"] = 70
             updated["rest"] = demote_rest_to_low(updated.get("rest") or "")
             kept.append(updated)
             continue
@@ -683,6 +749,7 @@ def apply_judge_decisions(candidates: list[dict], decisions_obj: dict | None) ->
             sys.stdout.write(f"[judge] Dropped candidate [{i}] {c['path']}:{c['start']}-{c['end']} (conf={conf})\n")
             continue
         updated = dict(c)
+        updated["confidence"] = conf
         if conf < 80 and sev in ("high", "medium"):
             updated["severity"] = "low"
             updated["rest"] = demote_rest_to_low(updated.get("rest") or "")
@@ -708,8 +775,75 @@ def extract_resolved_threads_summary(gql_data: dict) -> list[str]:
         path = t.get("path") or "unknown"
         ln = t.get("line") or t.get("originalLine") or "?"
         summary = fetch_pr_context.clean_body(c_nodes[0].get("body") or "", limit=300)
-        out.append(f"- `{path}:{ln}` [RESOLVED]: {summary}")
+        # Three-state awareness: resolved *and* still pointing at unchanged code is a dismissal,
+        # so the Judge must not re-nag it; resolved-but-outdated threads are superseded drafts.
+        if t.get("isResolved") and t.get("isOutdated") is False:
+            label = "[RESOLVED — code unchanged / dismissed]"
+        else:
+            label = "[RESOLVED]"
+        out.append(f"- `{path}:{ln}` {label}: {summary}")
     return out[-15:]
+
+
+def _line_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def extract_enclosing_excerpt(
+    flines: list[str], start: int, end: int, max_lines: int = 72
+) -> tuple[int, int]:
+    """Widen `[start, end]` to the enclosing function/class so the Judge sees guards, types, and cleanup."""
+    total = len(flines)
+    if total <= 0:
+        return 1, 0
+    start = max(1, min(int(start), total))
+    end = max(start, min(int(end), total))
+    start_indent = _line_indent(flines[start - 1])
+
+    lo = max(1, start - 14)
+    floor = max(1, start - 45)
+    for ln_no in range(start, floor - 1, -1):
+        text = flines[ln_no - 1]
+        stripped = text.strip()
+        if not stripped:
+            continue
+        is_decl = bool(SCOPE_HEADER_RE.match(stripped))
+        is_lower_scope = _line_indent(text) < start_indent and (
+            bool(SCOPE_HEADER_RE.match(stripped))
+            or stripped.endswith("{")
+            or stripped.endswith(":")
+            or stripped == ")"
+        )
+        if is_decl or is_lower_scope:
+            lo = ln_no
+            break
+
+    hi = min(total, end + 20)
+    span = end - start + 1
+    budget = max(int(max_lines), span)
+    # Trim the larger slack first so `[start, end]` always stays fully visible.
+    while (hi - lo + 1) > budget:
+        room_above = start - lo
+        room_below = hi - end
+        if room_above >= room_below and room_above > 0:
+            lo += 1
+        elif room_below > 0:
+            hi -= 1
+        else:
+            break
+    return lo, hi
+
+
+JUDGE_THINKING_FLOOR = ("off", "minimal", "low")
+
+
+def judge_thinking_level(thinking: str, security_attention: bool, candidates: list[dict]) -> str:
+    """Escalate the Judge to `medium` thinking only when a High finding or security signal is in play."""
+    high_stakes = bool(security_attention) or any(
+        (c.get("severity") or "").lower() == "high" for c in candidates
+    )
+    base = (thinking or "").strip().lower()
+    return "medium" if high_stakes and base not in JUDGE_THINKING_FLOOR else "low"
 
 
 def build_judge_input(
@@ -752,10 +886,12 @@ def build_judge_input(
         loc = f"{c['path']}:{c['start']}-{c['end']}" if c["start"] != c["end"] else f"{c['path']}:{c['start']}"
         full_path = post_review.safe_worktree_file(worktree_root, c["path"])
         snippet_lines = []
+        snippet_limit = 60
         if full_path:
-            flines = open(full_path, encoding="utf-8", errors="replace").read().splitlines()
-            lo = max(1, c["start"] - 10)
-            hi = min(len(flines), c["end"] + 10)
+            with open(full_path, encoding="utf-8", errors="replace") as ffh:
+                flines = ffh.read().splitlines()
+            lo, hi = extract_enclosing_excerpt(flines, c["start"], c["end"])
+            snippet_limit = max(60, hi - lo + 1)
             for ln_no in range(lo, hi + 1):
                 marker = ">>" if c["start"] <= ln_no <= c["end"] else "  "
                 snippet_lines.append(f"{marker} L{ln_no:<5d} {flines[ln_no - 1]}")
@@ -769,12 +905,39 @@ def build_judge_input(
                 "",
                 f"Ground-truth file excerpt (`{c['path']}`):",
                 "```",
-                "\n".join(snippet_lines[:60]),
+                "\n".join(snippet_lines[:snippet_limit]),
                 "```",
                 "",
             ]
         )
     return "\n".join(blocks)
+
+
+def rank_candidates(candidates: list[dict], max_findings: int = 8) -> list[dict]:
+    """Severity first, then higher verified confidence, then original finder order."""
+    ranked = sorted(
+        enumerate(candidates),
+        key=lambda pair: (
+            SEVERITY_RANK.get(pair[1].get("severity", "medium"), 1),
+            -_candidate_confidence(pair[1]),
+            pair[0],
+        ),
+    )
+    return [c for _, c in ranked[:max_findings]]
+
+
+def compute_verdict(
+    selected: list[dict],
+    security_attention: bool,
+    has_partial_failure: bool = False,
+) -> tuple[str, str]:
+    if not selected:
+        verdict = "incomplete (partial coverage)" if has_partial_failure else "looks good"
+        return verdict, "No issues"
+    verdict = (
+        "needs changes" if any(c.get("severity") in ("high", "medium") for c in selected) else "nits"
+    )
+    return verdict, ("Needs attention" if security_attention else "No issues")
 
 
 def assemble_review_markdown(
@@ -786,21 +949,8 @@ def assemble_review_markdown(
     max_findings: int = 8,
     has_partial_failure: bool = False,
 ) -> str:
-    ranked = sorted(
-        enumerate(candidates),
-        key=lambda pair: (SEVERITY_RANK.get(pair[1].get("severity", "medium"), 1), pair[0]),
-    )
-    selected = [c for _, c in ranked[:max_findings]]
-
-    if not selected:
-        verdict = "incomplete (partial coverage)" if has_partial_failure else "looks good"
-        sec_str = "No issues"
-    elif any(c.get("severity") in ("high", "medium") for c in selected):
-        verdict = "needs changes"
-        sec_str = "Needs attention" if security_attention else "No issues"
-    else:
-        verdict = "nits"
-        sec_str = "Needs attention" if security_attention else "No issues"
+    selected = rank_candidates(candidates, max_findings=max_findings)
+    verdict, sec_str = compute_verdict(selected, security_attention, has_partial_failure)
 
     out = [
         "## Review by Huggy",
@@ -856,13 +1006,299 @@ def strip_pr_description_section(template_text: str) -> str:
     ).strip()
 
 
+def scrubbed_static_env(isolated_dir: str | None = None) -> dict[str, str]:
+    """Return the ONLY environment a local static/syntax subprocess may inherit (no secrets, ever).
+
+    Callers pass a fresh throwaway directory as `isolated_dir`; `HOME`, `TMPDIR`, and every tool cache
+    then point inside it so no credential file from the runner (`$RUNNER_TEMP/pi-gcp-sa-*.json`,
+    `$HOME/.config/gcloud`) is reachable, and bytecode is never written into the PR worktree.
+    """
+    env = {k: os.environ[k] for k in STATIC_HINT_ENV_KEYS if k in os.environ}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if isolated_dir:
+        env["HOME"] = isolated_dir
+        env["TMPDIR"] = isolated_dir
+        env["XDG_CACHE_HOME"] = isolated_dir
+        env["RUFF_CACHE_DIR"] = isolated_dir
+    return env
+
+
+def _diag_path_to_rel(path: str, worktree_root: str, rel_by_abs: dict[str, str] | None = None) -> str:
+    """Map a tool diagnostic path (absolute `/...` or relative) back to a changed-file `rel`."""
+    norm = (path or "").replace("\\", "/").strip()
+    if not norm:
+        return ""
+    candidate = norm if os.path.isabs(norm) else os.path.join(worktree_root, norm)
+    try:
+        canonical = os.path.realpath(candidate)
+    except (OSError, ValueError):
+        return ""
+    if rel_by_abs and canonical in rel_by_abs:
+        return rel_by_abs[canonical]
+    return _relative_diag_path(norm, worktree_root)
+
+
+def _relative_diag_path(path: str, worktree_root: str) -> str:
+    norm = (path or "").replace("\\", "/").strip()
+    if not norm:
+        return ""
+    if os.path.isabs(norm):
+        try:
+            norm = os.path.relpath(os.path.realpath(norm), os.path.realpath(worktree_root))
+        except (OSError, ValueError):
+            return ""
+    norm = norm.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return "" if norm.startswith("../") else norm
+
+
+def _parse_static_diagnostics(raw: str) -> list[tuple[str, int, str]]:
+    """Parse `path:line[:col]: message`, ruff concise, actionlint/shellcheck gcc, and py_compile output."""
+    diags: list[tuple[str, int, str]] = []
+    lines = (raw or "").splitlines()
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        py_m = PYCOMPILE_FILE_RE.search(line)
+        if py_m:
+            msg = "syntax error"
+            for follow in lines[idx + 1 : idx + 8]:
+                if ERROR_LINE_RE.match(follow.strip()):
+                    msg = follow.strip()
+                    break
+            diags.append((py_m.group("path"), int(py_m.group("line")), msg))
+            continue
+        m = DIAG_LINE_RE.match(line)
+        if not m:
+            continue
+        msg = (m.group("msg") or "").strip()
+        if not msg or msg.startswith("//"):
+            continue
+        diags.append((m.group("path"), int(m.group("line")), msg))
+    return diags
+
+
+def _compiled_pyc_paths(py_abs_paths: list[str]) -> set[str]:
+    """List bytecode files `py_compile` would write for these sources (so we can keep the worktree clean)."""
+    found: set[str] = set()
+    for abs_path in py_abs_paths:
+        cache_dir = os.path.join(os.path.dirname(abs_path), "__pycache__")
+        stem = os.path.splitext(os.path.basename(abs_path))[0]
+        try:
+            names = os.listdir(cache_dir)
+        except OSError:
+            continue
+        for name in names:
+            if name.startswith(f"{stem}.") and name.endswith(".pyc"):
+                found.add(os.path.join(cache_dir, name))
+    return found
+
+
+def _remove_new_pyc_files(py_abs_paths: list[str], pre_existing: set[str]) -> None:
+    """Delete only the `__pycache__` entries this run created; leaving the PR worktree untouched."""
+    for leftover in _compiled_pyc_paths(py_abs_paths) - pre_existing:
+        try:
+            os.remove(leftover)
+            cache_dir = os.path.dirname(leftover)
+            if not os.listdir(cache_dir):
+                os.rmdir(cache_dir)
+        except OSError:
+            continue
+
+
+def collect_diff_static_hints(
+    diff_text: str,
+    changed_paths: list[str],
+    worktree_root: str = ".",
+    custom_lint_cmd: str = "",
+    runner=subprocess.run,
+) -> str:
+    """Run secret-free, read-only local syntax/lint probes and keep ONLY PR-diff-adjacent diagnostics.
+
+    Zero LLM tokens, zero third-party Python deps, and a strictly scrubbed subprocess environment
+    (`PATH`, `LANG`, `LC_ALL` only; `HOME`/`TMPDIR`/caches redirected into a throwaway directory).
+    Every probed path is resolved through `post_review.safe_worktree_file`, so symlink escapes are
+    dropped and the canonical absolute `/...` argument can never be parsed as a command-line flag.
+    """
+    changed = [p for p in dict.fromkeys(changed_paths or []) if p]
+    if not changed:
+        return ""
+
+    on_disk: dict[str, str] = {}
+    for rel in changed:
+        full = post_review.safe_worktree_file(worktree_root, rel)
+        if full:
+            on_disk[rel] = full
+    if not on_disk:
+        return ""
+    rel_by_abs = {path: rel for rel, path in on_disk.items()}
+
+    adjacent: dict[str, set[int]] = {}
+    try:
+        hunk_of = post_review.parse_diff_hunks(diff_text or "")
+    except Exception:
+        hunk_of = {}
+    for path, line in hunk_of:
+        if path not in on_disk:
+            continue
+        bucket = adjacent.setdefault(path, set())
+        for delta in range(-STATIC_HINT_ADJACENT_LINES, STATIC_HINT_ADJACENT_LINES + 1):
+            bucket.add(line + delta)
+    if not adjacent:
+        return ""
+
+    safe_env: dict[str, str] = {}
+    raw_chunks: list[str] = []
+
+    def _run(cmd: list[str], timeout: int) -> None:
+        try:
+            proc = runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=safe_env,
+                cwd=worktree_root,
+            )
+        except Exception:
+            return
+        raw_chunks.append((proc.stdout or "") + "\n" + (proc.stderr or ""))
+
+    py_files = sorted(p for p in on_disk if p.endswith(".py"))
+    wf_files = sorted(
+        p for p in on_disk if p.startswith(".github/workflows/") and p.endswith((".yml", ".yaml"))
+    )
+    sh_files = sorted(p for p in on_disk if p.endswith(".sh"))
+    py_abs = [on_disk[p] for p in py_files]
+    wf_abs = [on_disk[p] for p in wf_files]
+    sh_abs = [on_disk[p] for p in sh_files]
+
+    # A fresh throwaway HOME/TMPDIR/cache keeps credentials and bytecode away from the runner and worktree.
+    with tempfile.TemporaryDirectory(prefix="huggy-lint-") as isolated_dir:
+        safe_env.update(scrubbed_static_env(isolated_dir))
+
+        # `py_compile` needs no external tooling: it catches syntax/indentation errors immediately.
+        # `-B` + `PYTHONDONTWRITEBYTECODE=1` keep `__pycache__` out of the worktree; every path is an
+        # absolute `/...` from `safe_worktree_file`, so it can never be mistaken for a flag.
+        if py_abs:
+            before = _compiled_pyc_paths(py_abs)
+            _run(["python3", "-B", "-m", "py_compile", *py_abs], 10)
+            _remove_new_pyc_files(py_abs, before)
+
+        lint_cmd = (custom_lint_cmd or "").strip()
+        if lint_cmd:
+            _run(["bash", "-lc", lint_cmd], 20)
+        else:
+            if py_abs and shutil.which("ruff", path=safe_env.get("PATH")):
+                _run(["ruff", "check", "--output-format", "concise", "--", *py_abs], 20)
+            if wf_abs and shutil.which("actionlint", path=safe_env.get("PATH")):
+                # Go's `flag` package honours `--`; keep it so argument handling stays unambiguous.
+                _run(["actionlint", "--", *wf_abs], 20)
+            if sh_abs and shutil.which("shellcheck", path=safe_env.get("PATH")):
+                # ShellCheck's option parser has no portable `--` terminator, so the guarantee here is that
+                # every argument is a canonical `/...` path and therefore can never look like a flag.
+                _run(["shellcheck", "-f", "gcc", *sh_abs], 20)
+
+    seen: set[tuple[str, int, str]] = set()
+    hints: list[str] = []
+    for raw in raw_chunks:
+        for raw_path, line_no, msg in _parse_static_diagnostics(raw):
+            rel = _diag_path_to_rel(raw_path, worktree_root, rel_by_abs)
+            if rel not in on_disk:
+                continue
+            allowed = adjacent.get(rel)
+            if not allowed or line_no not in allowed:
+                continue
+            key = (rel, line_no, msg)
+            if key in seen:
+                continue
+            seen.add(key)
+            hints.append(f"- `{rel}:{line_no}` {msg}")
+            if len(hints) >= STATIC_HINT_MAX_LINES:
+                break
+        if len(hints) >= STATIC_HINT_MAX_LINES:
+            break
+    return "\n".join(hints)[:STATIC_HINT_MAX_CHARS]
+
+
+def read_text_file(path: str, default: str = "") -> str:
+    """Read a UTF-8 text file, returning `default` when it is missing or unreadable (no leaked handles)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def write_json_summary(
+    path: str,
+    candidates: list[dict],
+    effort: int,
+    security_attention: bool,
+    has_partial_failure: bool,
+    max_findings: int = 8,
+) -> None:
+    """Write a machine-readable review summary so prompt/model changes can be benchmarked offline."""
+    if not path:
+        return
+    published = rank_candidates(candidates, max_findings=max_findings)
+    verdict, _ = compute_verdict(published, security_attention, has_partial_failure)
+    published_ids = {id(c) for c in published}
+    payload = {
+        "verdict": verdict,
+        "effort": max(1, min(5, int(effort))),
+        "security_attention": bool(security_attention),
+        "partial_coverage": bool(has_partial_failure),
+        "candidates": [
+            {
+                "path": c.get("path"),
+                "start": c.get("start"),
+                "end": c.get("end"),
+                "severity": c.get("severity"),
+                "confidence": _candidate_confidence(c),
+                "title": c.get("rest") or "",
+                "body": c.get("body_text") or "",
+                "published": id(c) in published_ids,
+            }
+            for c in candidates
+        ],
+    }
+    try:
+        with open(path, "w", encoding="utf-8") as jfh:
+            json.dump(payload, jfh, indent=2, ensure_ascii=False)
+            jfh.write("\n")
+        print(f"Wrote {path} ({len(payload['candidates'])} candidate(s)).")
+    except OSError as exc:
+        sys.stderr.write(f"Failed to write --json-out summary to {path}: {exc}\n")
+
+
 def main() -> int:
     phase = "all"
-    for idx_arg, arg in enumerate(sys.argv[1:]):
-        if arg == "--phase" and idx_arg + 2 < len(sys.argv):
-            phase = sys.argv[idx_arg + 2].strip().lower()
-        elif arg.startswith("--phase="):
+    dry_run = False
+    json_out_path = ""
+    argv = sys.argv[1:]
+    i_arg = 0
+    while i_arg < len(argv):
+        arg = argv[i_arg]
+        if arg == "--phase" and i_arg + 1 < len(argv):
+            phase = argv[i_arg + 1].strip().lower()
+            i_arg += 2
+            continue
+        if arg.startswith("--phase="):
             phase = arg.split("=", 1)[1].strip().lower()
+        elif arg == "--json-out" and i_arg + 1 < len(argv):
+            json_out_path = argv[i_arg + 1].strip()
+            i_arg += 2
+            continue
+        elif arg.startswith("--json-out="):
+            json_out_path = arg.split("=", 1)[1].strip()
+        elif arg == "--dry-run":
+            dry_run = True
+        i_arg += 1
+    # `--dry-run` (without an explicit single phase) runs find + judge end-to-end in one local invocation.
+    dry_run_inline = bool(dry_run and phase not in ("find", "judge"))
 
     temp = os.environ.get("RUNNER_TEMP", "/tmp")
     stage_path = os.path.join(temp, "review-stage.json")
@@ -901,11 +1337,15 @@ def main() -> int:
     meta_path = os.path.join(temp, "pr-meta.json")
     judge_prompt_path = os.path.join(temp, "pi-action", "prompts", "judge.md")
 
-    meta = json.loads(open(meta_path, encoding="utf-8").read()) if os.path.isfile(meta_path) else {}
-    scoped_rules_md = open(scoped_rules_path, encoding="utf-8").read() if os.path.isfile(scoped_rules_path) else ""
+    meta = json.loads(read_text_file(meta_path) or "{}")
+    scoped_rules_md = read_text_file(scoped_rules_path)
+    # Model inversion: which family authored the PR (populated by `fetch_pr_context.py` for bot-authored PRs).
+    ai_author_family = (meta.get("ai_author_family") or "").strip().lower()
 
-    def run_judge_verification(cands: list[dict], deadline_mono: float) -> tuple[list[dict], bool]:
-        judge_prompt = open(judge_prompt_path, encoding="utf-8").read()
+    def run_judge_verification(
+        cands: list[dict], deadline_mono: float, security_attention: bool = False
+    ) -> tuple[list[dict], bool]:
+        judge_prompt = read_text_file(judge_prompt_path)
         cand_paths = list(dict.fromkeys(c["path"] for c in cands))
         judge_rules = fetch_pr_context.collect_scoped_rules(cand_paths) or scoped_rules_md
         judge_input = build_judge_input(
@@ -915,17 +1355,28 @@ def main() -> int:
             scoped_rules_md=judge_rules,
             team_learnings=meta.get("team_learnings") or "",
         )
-        judge_models = list(
-            dict.fromkeys(m for m in (primary_model, primary_model, wingman_model, fallback_model) if m)
-        )
-        # Keep unique models while allowing one retry on primary before fallback
+        base_judge_models = [
+            m for m in (primary_model, primary_model, wingman_model, fallback_model) if m
+        ]
+        # Model inversion: if the PR was authored by the Lead's family, judge with the wingman first.
+        if (
+            ai_author_family
+            and wingman_model
+            and infer_model_family(primary_model) == ai_author_family
+        ):
+            wingman_family = infer_model_family(wingman_model)
+            if wingman_family and wingman_family != ai_author_family:
+                base_judge_models = [wingman_model, *base_judge_models]
+        judge_models = list(dict.fromkeys(base_judge_models))
+        # Keep unique models while allowing one retry on the first model before fallback
         if len(judge_models) == 1:
             judge_models = [judge_models[0], judge_models[0]]
         judge_tools = (os.environ.get("PI_JUDGE_TOOLS") or "read,grep,find,ls").strip()
+        judge_thinking = judge_thinking_level(thinking, security_attention, cands)
         judge_raw = invoke_pi(
             prompt_text=judge_input,
             model_candidates=judge_models,
-            thinking="low",
+            thinking=judge_thinking,
             tools_arg=judge_tools,
             rubric_path=rubric_path,
             attempt_timeout_sec=240,
@@ -946,7 +1397,7 @@ def main() -> int:
     if phase == "judge":
         if not os.path.isfile(stage_path):
             return 0 if os.path.isfile(review_out_path) else 1
-        stage = json.loads(open(stage_path, encoding="utf-8").read())
+        stage = json.loads(read_text_file(stage_path))
         if not stage.get("judge_pending"):
             return 0
         all_candidates = stage.get("all_candidates") or []
@@ -959,7 +1410,9 @@ def main() -> int:
         deadline = time.monotonic() + max(60, int(stage.get("remaining_sec") or 240))
         judge_failed = False
         if judge_enabled and all_candidates and os.path.isfile(judge_prompt_path):
-            all_candidates, judge_failed = run_judge_verification(all_candidates, deadline)
+            all_candidates, judge_failed = run_judge_verification(
+                all_candidates, deadline, security_attention=any_sec
+            )
         max_findings = 8 if num_bundles == 1 else min(15, 6 + 2 * num_bundles)
         final_md = redact_secret(
             assemble_review_markdown(
@@ -976,10 +1429,18 @@ def main() -> int:
         with open(review_out_path, "w", encoding="utf-8") as rfh:
             rfh.write(final_md)
         print(f"Wrote {review_out_path} ({len(final_md)} bytes, {min(len(all_candidates), max_findings)} findings).")
+        write_json_summary(
+            json_out_path,
+            all_candidates,
+            max_effort,
+            any_sec,
+            has_partial,
+            max_findings=max_findings,
+        )
         return 1 if judge_failed else 0
 
-    brief_template = open(brief_template_path, encoding="utf-8").read()
-    diff_text = open(diff_path, encoding="utf-8", errors="replace").read() if os.path.isfile(diff_path) else ""
+    brief_template = read_text_file(brief_template_path)
+    diff_text = read_text_file(diff_path)
     gitattributes_globs = meta.get("gitattributes_globs") or []
     failed_ci_logs = meta.get("failed_ci_logs") or ""
     extra_direct_issues = meta.get("extra_direct_issues") or []
@@ -1020,15 +1481,31 @@ def main() -> int:
         f"parallel={min(max_parallel, total_passes)}, budget={total_budget_sec // 60}m ({pool_desc})."
     )
 
+    static_hints = ""
+    try:
+        static_hints = collect_diff_static_hints(
+            diff_text,
+            [f["path"] for f in parsed_files],
+            worktree_root=".",
+            custom_lint_cmd=os.environ.get("PI_REVIEW_LINT_CMD") or "",
+        )
+    except Exception as exc:  # pragma: no cover - static hints must never break a review
+        sys.stderr.write(f"[static-hints] skipped: {exc}\n")
+    if static_hints:
+        print(f"[static-hints] {len(static_hints.splitlines())} diff-adjacent diagnostic(s) collected.")
+    git_bugfix_history = meta.get("git_bugfix_history") or ""
+
     def run_pass(idx: int, b_files: list[dict], lens_name: str, lens_suffix: str) -> tuple[int, str, str | None]:
         b_paths = {f["path"] for f in b_files}
         siblings = [f for f in parsed_files if f["path"] not in b_paths]
         b_diff_path = os.path.join(temp, f"diff-numbered-b{idx}-{lens_name}.patch")
         role_name, worker_candidates = select_worker_candidates(
-            idx, primary_model, wingman_model, fallback_model
+            idx, primary_model, wingman_model, fallback_model, ai_author_family
         )
         label = f"Bundle {idx + 1}/{len(bundles)} ({role_name})" if len(bundles) > 1 else ""
         b_scoped_rules = fetch_pr_context.collect_scoped_rules(list(b_paths)) if len(bundles) > 1 else scoped_rules_md
+        # Deep-mode positional-bias mitigation: the two parallel lenses read multi-file bundles in opposite order.
+        ordered_b_files = list(reversed(b_files)) if (lens_name == "security" and len(b_files) > 1) else b_files
         ctx_md = fetch_pr_context.format_pr_context(
             meta.get("graphql") or {},
             comment_id=comment_id,
@@ -1036,7 +1513,7 @@ def main() -> int:
             incremental_diff_text=meta.get("incremental_diff") or "",
             last_reviewed_sha=meta.get("last_reviewed_sha"),
             annotated_diff_path=b_diff_path,
-            bundle_files=b_files,
+            bundle_files=ordered_b_files,
             sibling_files=siblings if len(bundles) > 1 else None,
             bundle_label=label,
             extra_generated_globs=gitattributes_globs,
@@ -1046,6 +1523,8 @@ def main() -> int:
             blast_radius=blast_radius,
             team_learnings=meta.get("team_learnings") or "",
             symbol_callers=meta.get("symbol_callers") or "",
+            static_hints=static_hints,
+            git_bugfix_history=git_bugfix_history,
         )
         include_desc = len(bundles) == 1 and lens_name in ("standard", "logic")
         t_template = brief_template if include_desc else strip_pr_description_section(brief_template)
@@ -1124,7 +1603,10 @@ def main() -> int:
 
     max_findings = 8 if len(bundles) == 1 else min(15, 6 + 2 * len(bundles))
     will_judge = bool(
-        judge_enabled and all_candidates and os.path.isfile(judge_prompt_path) and (deadline - time.monotonic()) > 45
+        judge_enabled
+        and all_candidates
+        and os.path.isfile(judge_prompt_path)
+        and ((deadline - time.monotonic()) > 45 or dry_run_inline)
     )
     if phase == "find":
         with open(stage_path, "w", encoding="utf-8") as sfh:
@@ -1158,11 +1640,21 @@ def main() -> int:
             )
             with open(review_out_path, "w", encoding="utf-8") as pfh:
                 pfh.write(provisional_md)
+            write_json_summary(
+                json_out_path,
+                all_candidates,
+                max_effort,
+                any_sec,
+                has_partial,
+                max_findings=max_findings,
+            )
             print(f"[find] Saved {len(all_candidates)} candidate(s) for precision Judge pass.")
             return 0
 
     if will_judge:
-        all_candidates, judge_failed_all = run_judge_verification(all_candidates, deadline)
+        all_candidates, judge_failed_all = run_judge_verification(
+            all_candidates, deadline, security_attention=any_sec
+        )
         if judge_failed_all:
             notes.append("> ⚠️ **Judge pass interrupted:** publishing unverified finder candidates.")
 
@@ -1179,6 +1671,17 @@ def main() -> int:
     with open(review_out_path, "w", encoding="utf-8") as fh:
         fh.write(final_md)
     print(f"Wrote {review_out_path} ({len(final_md)} bytes, {min(len(all_candidates), max_findings)} findings).")
+    write_json_summary(
+        json_out_path,
+        all_candidates,
+        max_effort,
+        any_sec,
+        has_partial,
+        max_findings=max_findings,
+    )
+    if dry_run_inline:
+        sys.stdout.write("\n---- dry-run review ----\n")
+        sys.stdout.write(final_md)
     return 0
 
 

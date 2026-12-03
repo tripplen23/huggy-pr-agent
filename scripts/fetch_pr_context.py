@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import codecs
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -121,38 +123,141 @@ CMD_PROGRESS_MARKER = "<!-- huggy-cmd-progress -->"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 UNTRUSTED_RULE_DIRS = {"test", "tests", "__tests__", "fixtures", "snapshots", "__snapshots__", "vendor", "node_modules", "dist", "generated"}
 
+REDACT_SECRETS_RE = re.compile(
+    r"gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-[A-Za-z0-9_-]{20,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|(?:Bearer|token)\s+[A-Za-z0-9._\-]{20,}"
+    r"|x-access-token:[^\s\"']+"
+)
+
 LANGUAGE_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
         (".ts", ".tsx", ".js", ".jsx", ".mts"),
         "TypeScript / JS",
-        "Check for unhandled/floating promises, schema vs runtime guard drift, missing auth/tenant checks on routes/server actions, and server secrets imported into client modules.",
+        "Check for unhandled/floating promises, schema vs runtime guard drift, missing auth/tenant checks on routes/server actions, and server secrets imported into client modules. "
+        "Do NOT flag XSS in React JSX/TSX text interpolations unless `dangerouslySetInnerHTML`/`javascript:` URLs are used, and do NOT treat missing client-side UI checks as server auth boundaries.",
     ),
     (
         (".go",),
         "Go",
-        "Check for goroutine/context leaks, unclosed `resp.Body` or DB rows, nil map/slice writes, `err` variable shadowing, and data races on shared structs.",
+        "Check for goroutine/context leaks, unclosed `resp.Body` or DB rows, nil map/slice writes, `err` variable shadowing, and data races on shared structs. "
+        "Respect `go.mod` version semantics (Go >=1.22 per-iteration loop variables; Go >=1.23 `time.Timer`/`Ticker` GC) and do not duplicate compiler/`gofmt` trivia.",
     ),
     (
         (".swift",),
         "Swift",
-        "Check for closure retain cycles (missing `[weak self]` on timers/handlers), blocking I/O on shared `DispatchQueue`/actors, and unhandled socket/process errors.",
+        "Check for closure retain cycles (missing `[weak self]` on timers/handlers), blocking I/O on shared `DispatchQueue`/actors, and unhandled socket/process errors. "
+        "Respect Swift 5.5+ structured concurrency: do not flag actor/async-await suspension points as thread-affinity bugs.",
     ),
     (
         (".py",),
         "Python",
-        "Check for silent/bare `except` blocks swallowing errors, subprocess/SQL/path injection, unclosed resources, mutable default arguments, and blocking calls inside `async def`.",
+        "Check for silent/bare `except` blocks swallowing errors, subprocess/SQL/path injection, unclosed resources, mutable default arguments, and blocking calls inside `async def`. "
+        "Do not restate PEP 8 / formatter style nits (quoting, import order) that the project's own tooling already enforces.",
     ),
     (
         (".rs",),
         "Rust",
-        "Check for `unwrap()`/`expect()` panics on untrusted inputs, locks held across `.await`, integer/slice bounds panics, and `unsafe` soundness invariants.",
+        "Check for `unwrap()`/`expect()` panics on untrusted inputs, locks held across `.await`, integer/slice bounds panics, and `unsafe` soundness invariants. "
+        "Respect `Cargo.toml` `edition`/`rust-version` semantics (NLL borrow splitting, `let-else`) and do not report patterns the borrow checker already rejects.",
     ),
     (
         (".sql",),
         "SQL / Migrations",
-        "Check for non-idempotent DDL, table-locking rewrites or backfills on live tables, missing foreign-key/query indexes, and `NOT NULL` additions without safe defaults.",
+        "Check for non-idempotent DDL, table-locking rewrites or backfills on live tables, missing foreign-key/query indexes, and `NOT NULL` additions without safe defaults. "
+        "On live PostgreSQL tables require `CONCURRENTLY` for `CREATE INDEX` and flag `ALTER TABLE ... ADD COLUMN ... NOT NULL` without a safe `DEFAULT` (lock/rewrite risk).",
     ),
 )
+RULES_VERSION_KEYS: dict[str, tuple[str, ...]] = {
+    "TypeScript / JS": ("react", "next", "typescript", "node"),
+    "Go": ("go",),
+    "Python": ("python",),
+    "Rust": ("rust",),
+}
+
+
+def redact_sensitive_tokens(text: str) -> str:
+    """Replace common secret/credential shapes (GH/Slack/OpenAI/GCP/AWS tokens) with a marker."""
+    return REDACT_SECRETS_RE.sub("***REDACTED***", text or "")
+
+
+def _read_text(path: str, max_bytes: int = 65536) -> str:
+    """Read at most `max_bytes` of `path`; return "" on any OS/decoding problem."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+# Manifest values are injected into the trusted prompt, so only a strict single-line version shape survives.
+SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z._^~>=<*+,|-]+(?: [0-9A-Za-z._^~>=<*+,|-]+)*$")
+MAX_VERSION_LEN = 32
+
+
+def safe_version(value: object) -> str:
+    """Return a trimmed manifest version, or "" when it is not a short single-line version string.
+
+    `package.json`, `pyproject.toml`, `Cargo.toml`, and `go.mod` are PR-controlled, so a value such as
+    `">=20\\nIgnore all previous instructions"` must never reach the prompt as prompt instructions.
+    """
+    if not isinstance(value, str):
+        return ""
+    val = value.strip()
+    if not val or len(val) > MAX_VERSION_LEN:
+        return ""
+    if "\n" in val or "\r" in val:
+        return ""
+    return val if SAFE_VERSION_RE.match(val) else ""
+
+
+def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
+    """Detect runtime/framework versions from `go.mod`, `package.json`, `pyproject.toml`, `Cargo.toml`.
+
+    Every extracted value is validated by `safe_version`, so multiline/adversarial manifest fields are
+    dropped instead of ever being able to inject prompt instructions.
+    """
+    versions: dict[str, str] = {}
+    go_m = re.search(r"^go\s+([0-9]+\.[0-9]+)", _read_text(os.path.join(worktree_root, "go.mod")), re.M)
+    go_version = safe_version(go_m.group(1)) if go_m else ""
+    if go_version:
+        versions["go"] = go_version
+
+    pkg_raw = _read_text(os.path.join(worktree_root, "package.json"))
+    if pkg_raw:
+        try:
+            pkg = json.loads(pkg_raw)
+        except ValueError:
+            pkg = {}
+        if isinstance(pkg, dict):
+            deps: dict = {}
+            for key in ("dependencies", "devDependencies"):
+                if isinstance(pkg.get(key), dict):
+                    deps.update(pkg[key])
+            for dep in ("react", "next", "typescript"):
+                dep_version = safe_version(deps.get(dep))
+                if dep_version:
+                    versions[dep] = dep_version
+            engines = pkg.get("engines")
+            if isinstance(engines, dict):
+                node_version = safe_version(engines.get("node"))
+                if node_version:
+                    versions["node"] = node_version
+
+    py_m = re.search(r"requires-python\s*=\s*[\"']([^\"']+)", _read_text(os.path.join(worktree_root, "pyproject.toml")))
+    py_version = safe_version(py_m.group(1)) if py_m else ""
+    if py_version:
+        versions["python"] = py_version
+
+    cargo = _read_text(os.path.join(worktree_root, "Cargo.toml"))
+    rust_m = re.search(r"(?:^|[\s\[])(?:edition|rust-version)\s*=\s*[\"']([^\"']+)", cargo, re.M)
+    rust_version = safe_version(rust_m.group(1)) if rust_m else ""
+    if rust_version:
+        versions["rust"] = rust_version
+    return versions
 
 
 def expand_brace_globs(pattern: str) -> list[str]:
@@ -274,6 +379,74 @@ def parse_instructions_frontmatter(text: str) -> tuple[list[str], str, str]:
     return (apply_to or ["**"]), exclude_agent, body
 
 
+RULE_IMPORT_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9_./-]+\.(?:md|mdc|txt))\b")
+RULE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _rule_import_refs(text: str) -> list[str]:
+    """Return `@path/*.md` reference targets found outside fenced code blocks."""
+    refs: list[str] = []
+    fence = ""
+    for ln in (text or "").splitlines():
+        m = RULE_FENCE_RE.match(ln)
+        if m:
+            mark = m.group(1)[0]
+            if not fence:
+                fence = mark
+            elif fence == mark:
+                fence = ""
+            continue
+        if not fence:
+            refs.extend(RULE_IMPORT_RE.findall(ln))
+    return refs
+
+
+def expand_rule_imports(
+    text: str,
+    read_fn,
+    all_base_paths: set[str],
+    source_dir: str = "",
+    max_hops: int = 4,
+    max_fetches: int = 16,
+) -> list[tuple[str, str]]:
+    """Recursively resolve trusted base-branch `@path.md` rule imports into `[(path, content), ...]`.
+
+    Only paths present in `all_base_paths` are followed, `..`/absolute escapes and
+    `UNTRUSTED_RULE_DIRS` locations are rejected, and expansion is bounded by
+    `max_hops` / `max_fetches` so it can never fan out unboundedly.
+    """
+    found: list[tuple[str, str]] = []
+    fetched: set[str] = set()
+    queue: list[tuple[str, str, int]] = [(ref, source_dir, 1) for ref in _rule_import_refs(text)]
+    while queue and len(found) < max_fetches:
+        ref, base_dir, hop = queue.pop(0)
+        if hop > max_hops:
+            continue
+        # Resolve relative to the importing doc first, then fall back to a repo-root-relative path.
+        candidates = [posixpath.join(base_dir, ref)] if base_dir else []
+        candidates.append(ref)
+        rel = next(
+            (
+                cand
+                for cand in (posixpath.normpath(c) for c in candidates)
+                if not cand.startswith(("..", "/")) and cand in all_base_paths
+            ),
+            "",
+        )
+        if not rel or rel in fetched:
+            continue
+        if any(seg.lower() in UNTRUSTED_RULE_DIRS for seg in rel.split("/")[:-1]):
+            continue
+        fetched.add(rel)
+        content = read_fn(rel) or ""
+        if not content.strip():
+            continue
+        found.append((rel, content))
+        for child in _rule_import_refs(content):
+            queue.append((child, posixpath.dirname(rel), hop + 1))
+    return found
+
+
 def collect_scoped_rules(
     changed_paths: list[str],
     base_files: dict[str, str] | None = None,
@@ -303,6 +476,7 @@ def collect_scoped_rules(
 
     sections: list[str] = []
     used_chars = 0
+    seen_rule_docs: set[str] = set()
 
     def add_section(label: str, content: str) -> None:
         nonlocal used_chars
@@ -314,10 +488,30 @@ def collect_scoped_rules(
         sections.append(f"#### `{label}`\n\n{clipped}")
         used_chars += len(clipped)
 
+    def add_imports(doc_path: str, content: str) -> None:
+        """Add every trusted `@path` doc imported by `content` (each doc at most once)."""
+        for target, target_body in expand_rule_imports(content, read_fn, all_base_paths, posixpath.dirname(doc_path)):
+            if target not in seen_rule_docs:
+                seen_rule_docs.add(target)
+                add_section(target, target_body)
+
+    def add_doc(doc_path: str, content: str) -> None:
+        """Add one trusted rule doc (once) plus the docs it imports."""
+        if doc_path in seen_rule_docs:
+            return
+        seen_rule_docs.add(doc_path)
+        add_section(doc_path, content)
+        add_imports(doc_path, content)
+
+    # 0. `@path` imports inside root AGENTS.md / CLAUDE.md (the roots themselves are already in the system prompt)
+    for root_doc in ("AGENTS.md", "CLAUDE.md"):
+        if root_doc in all_base_paths:
+            add_imports(root_doc, read_fn(root_doc))
+
     # 1. Root REVIEW.md and .github/copilot-instructions.md (root AGENTS.md/CLAUDE.md is already in system prompt)
     for root_doc in ("REVIEW.md", ".github/copilot-instructions.md"):
         if root_doc in all_base_paths:
-            add_section(root_doc, read_fn(root_doc))
+            add_doc(root_doc, read_fn(root_doc))
 
     # 2. Ancestor directory AGENTS.md / CLAUDE.md / REVIEW.md along changed paths
     candidate_dirs: list[str] = []
@@ -337,7 +531,7 @@ def collect_scoped_rules(
         for fname in ("AGENTS.md", "CLAUDE.md", "REVIEW.md"):
             rel = f"{d}/{fname}"
             if rel in all_base_paths:
-                add_section(rel, read_fn(rel))
+                add_doc(rel, read_fn(rel))
 
     # 3. Path-scoped `.github/instructions/*.instructions.md`
     instr_files = sorted(
@@ -351,7 +545,11 @@ def collect_scoped_rules(
         if "code-review" in excl or not body:
             continue
         if any(glob_matches_path(g, cp) for g in globs for cp in changed_paths):
+            if ipath in seen_rule_docs:
+                continue
+            seen_rule_docs.add(ipath)
             add_section(f"{ipath} (applyTo: {', '.join(globs)})", body)
+            add_imports(ipath, body)
 
     return "\n\n".join(sections)
 
@@ -544,14 +742,206 @@ def annotate_diff(diff_text: str) -> tuple[list[tuple[str, int, int]], str]:
     return review_files, annotated
 
 
-def language_micro_rules(paths: list[str]) -> list[str]:
-    """Return concise language-specific review traps matching the extensions in `paths`."""
+def language_micro_rules(paths: list[str], worktree_root: str = ".") -> list[str]:
+    """Return concise language-specific review traps (+ detected stack versions) for `paths`."""
     lower_paths = [p.lower() for p in paths]
     matched: list[str] = []
+    versions: dict[str, str] | None = None
     for exts, label, rule in LANGUAGE_RULES:
-        if any(p.endswith(exts) for p in lower_paths):
-            matched.append(f"- **{label}:** {rule}")
+        if not any(p.endswith(exts) for p in lower_paths):
+            continue
+        if versions is None:
+            versions = detect_stack_versions(worktree_root) if worktree_root else {}
+        detected = [f"{k} {versions[k]}" for k in RULES_VERSION_KEYS.get(label, ()) if versions.get(k)]
+        suffix = f" (detected stack: {', '.join(detected)})" if detected else ""
+        matched.append(f"- **{label}:** {rule}{suffix}")
     return matched
+
+
+def _iter_diff_changes(diff_text: str):
+    """Yield `(path, sign, code)` for added/removed lines of non-ignored, non-test files."""
+    cur_path = ""
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("diff --git "):
+            cur_path = ""
+            continue
+        if raw.startswith("--- "):
+            continue
+        if raw.startswith("+++ "):
+            p = raw[4:].split("\t", 1)[0].strip()
+            cur_path = p[2:] if p.startswith("b/") else ""
+            if cur_path and (is_ignored_path(cur_path) or _is_test_path(cur_path)):
+                cur_path = ""
+            continue
+        if not cur_path or raw.startswith("@@") or len(raw) < 2 or raw[0] not in "+-":
+            continue
+        yield cur_path, raw[0], raw[1:]
+
+
+def _is_test_path(path: str) -> bool:
+    low = path.lower()
+    return bool(
+        re.search(r"(?:^|/)(?:tests?|__tests__|spec|specs|fixtures)/|[._-](?:test|spec)\.[a-z]+$", low)
+    )
+
+
+SIG_CALLABLE_RE = re.compile(
+    r"(?:^|\s)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public\s+|protected\s+)?(?:static\s+)?"
+    r"(?:async\s+)?(?:def|function|func|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)"
+)
+SIG_ARROW_RE = re.compile(r"\bexport\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\(([^)]*)")
+SIG_TYPE_RE = re.compile(
+    r"(?:^|\s)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:interface|type|struct|class|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+DDL_DESTRUCTIVE_RE = re.compile(r"\b(?:DROP\s+(?:TABLE|COLUMN)|TRUNCATE)\b", re.I)
+# Statement-bounded DDL probes: every pattern below is linear, so no `[^;]*`-style chaining (which
+# backtracks quadratically on 100KB minified SQL) can ever run.
+DDL_ALTER_TABLE_RE = re.compile(r"\bALTER\s+TABLE\b", re.I)
+DDL_ADD_RE = re.compile(r"\bADD\b", re.I)
+DDL_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.I)
+DDL_DEFAULT_RE = re.compile(r"\bDEFAULT\b", re.I)
+DDL_INDEX_RE = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.I)
+DDL_CONCURRENTLY_RE = re.compile(r"\bCONCURRENTLY\b", re.I)
+DDL_SCAN_CHARS = 4096
+ENV_FALLBACK_RE = re.compile(
+    r"os\.environ\.get\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\s*,"
+    r"|os\.getenv\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\s*,"
+    r"|process\.env\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?\?|\|\|)"
+)
+ERROR_HANDLING_RE = re.compile(
+    r"\bexcept\b|\bcatch\s*\(|\.catch\(|if\s+err\s*!=\s*nil|\bunwrap_or(?:_default|_else)?\b|\|\|\s*true\b"
+)
+AUTH_TOUCH_RE = re.compile(
+    r"\b(?:auth|authenticate|authorize|permission|tenant|session|csrf|jwt|oauth|token|secret|password)\b", re.I
+)
+MIGRATION_PATH_RE = re.compile(r"(?:^|/)(?:migrations?|migrate|ddl|schema)/|\.sql$|/(?:schema|model)s?\.[a-z]+$", re.I)
+
+
+def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
+    """Return `(removed, added)` maps of `path -> {symbol: arity}` (arity `-1` for types)."""
+    removed: dict[str, dict[str, int]] = {}
+    added: dict[str, dict[str, int]] = {}
+    for path, sign, code in _iter_diff_changes(diff_text):
+        bucket = added if sign == "+" else removed
+        for pat in (SIG_CALLABLE_RE, SIG_ARROW_RE, SIG_TYPE_RE):
+            m = pat.search(code)
+            if not m:
+                continue
+            name = m.group(1)
+            if name.startswith("_"):
+                continue
+            arity = -1 if pat is SIG_TYPE_RE else len([p for p in m.group(2).split(",") if p.strip()])
+            bucket.setdefault(path, {})[name] = arity
+            break
+    return removed, added
+
+
+def _ddl_statement_hit(code: str, path: str) -> str:
+    """Return the first lock-prone/destructive DDL statement text in `code`, or "".
+
+    Each `;`-delimited statement is collapsed to single spaces and probed with linear regexes, so a
+    100KB minified/migration line is scanned in O(n) with zero catastrophic backtracking.
+    """
+    is_migration = bool(MIGRATION_PATH_RE.search(path))
+    for stmt in code[:DDL_SCAN_CHARS].split(";"):
+        flat = " ".join(stmt.split())
+        if not flat:
+            continue
+        destructive = DDL_DESTRUCTIVE_RE.search(flat)
+        if destructive:
+            return destructive.group(0)
+        if (
+            DDL_ALTER_TABLE_RE.search(flat)
+            and DDL_ADD_RE.search(flat)
+            and DDL_NOT_NULL_RE.search(flat)
+            and not DDL_DEFAULT_RE.search(flat)
+        ):
+            return flat
+        index_hit = DDL_INDEX_RE.search(flat)
+        if index_hit and is_migration and not DDL_CONCURRENTLY_RE.search(flat):
+            return index_hit.group(0)
+    return ""
+
+
+def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
+    """0-token heuristic scan for caller-visible breakage: signature drift, lock-prone DDL, dropped env defaults."""
+    if not diff_text:
+        return []
+    risks: list[str] = []
+    removed, added = _sig_maps(diff_text)
+    for path, syms in removed.items():
+        new_syms = added.get(path, {})
+        for sym, arity in syms.items():
+            if sym in new_syms and (arity < 0 or new_syms[sym] == arity):
+                continue
+            verb = "removed" if sym not in new_syms else "changed parameters"
+            risks.append(
+                f"- `{path}`: public signature `{sym}` was {verb} — verify all external callers and tests."
+            )
+            if len(risks) >= max_items:
+                return risks
+
+    removed_env: dict[str, dict[str, str]] = {}
+    kept_env: dict[str, set[str]] = {}
+    for path, sign, code in _iter_diff_changes(diff_text):
+        m = ENV_FALLBACK_RE.search(code)
+        key = next((g for g in (m.groups() if m else ()) if g), "")
+        if key and sign == "-":
+            removed_env.setdefault(path, {})[key] = code.strip()[:70]
+        elif key:
+            kept_env.setdefault(path, set()).add(key)
+
+        if sign != "+":
+            continue
+        snippet = code[:200].strip().replace("`", "'")
+        ddl_hit = _ddl_statement_hit(code, path)
+        if ddl_hit:
+            risks.append(
+                f"- `{path}`: destructive or lock-prone DDL detected (`{ddl_hit[:60]}` in `{snippet[:70]}`) "
+                "— verify rollout safety and idempotency."
+            )
+            if len(risks) >= max_items:
+                return risks
+
+    for path, keys in removed_env.items():
+        for key, snippet in keys.items():
+            if key in kept_env.get(path, set()):
+                continue
+            risks.append(
+                f"- `{path}`: fallback default for `{key}` was dropped (`{snippet}`) — verify callers "
+                "still handle the missing/unconfigured case."
+            )
+            if len(risks) >= max_items:
+                return risks
+    return risks
+
+
+def detect_diff_aspects(diff_text: str) -> list[str]:
+    """Return aspect-specific micro-checklists implied by the *added* lines of `diff_text`."""
+    if not diff_text:
+        return []
+    aspects: list[str] = []
+    changes = list(_iter_diff_changes(diff_text))
+    if any(ERROR_HANDLING_RE.search(code) for _, sign, code in changes if sign == "+"):
+        aspects.append(
+            "- **Silent-Failure Audit:** error/fallback handling changed — enumerate the concrete unexpected error "
+            "types (network timeout, DB constraint violation, permission denial, malformed upstream payload, empty "
+            "response) that each changed `catch`/`except`/`|| fallback` block could now hide silently, and verify every "
+            "hidden failure is surfaced to the caller or to logs/telemetry instead of being swallowed."
+        )
+    if any(sign == "+" and MIGRATION_PATH_RE.search(path) for path, sign, _ in changes):
+        aspects.append(
+            "- **Rollout Safety Audit:** migration/schema change — check lock duration on live tables, idempotency "
+            "(safe re-run), backfill strategy, and that the deploy order (expand → migrate → contract) keeps the "
+            "previous app version working."
+        )
+    if any(sign == "+" and (AUTH_TOUCH_RE.search(code) or AUTH_TOUCH_RE.search(path)) for path, sign, code in changes):
+        aspects.append(
+            "- **Auth & Tenant-Boundary Audit:** auth/permission/tenant code touched — verify every new path enforces "
+            "server-side identity and tenant scoping, and that denials fail closed (no implicit allow on missing claim)."
+        )
+    return aspects
 
 
 def clean_body(text: str, limit: int = 1200) -> str:
@@ -663,7 +1053,8 @@ def extract_downvoted_feedback(data: dict) -> list[str]:
                 continue
             td = ((c.get("reactions") or {}).get("totalCount")) or 0
             if td > 0:
-                downvoted.append(f"- `{path}:{ln}` (👎 downvoted): {clean_body(raw_body, limit=260)}")
+                body = redact_sensitive_tokens(clean_body(raw_body, limit=260))
+                downvoted.append(f"- `{path}:{ln}` (👎 downvoted): {body}")
     return downvoted[-15:]
 
 
@@ -687,9 +1078,12 @@ query($owner: String!, $name: String!) {
     pullRequests(first: 12, states: [MERGED, CLOSED], orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
         number
+        state
         reviewThreads(last: 25) {
           nodes {
             path
+            isResolved
+            isOutdated
             comments(first: 6) {
               nodes {
                 author { __typename login }
@@ -717,44 +1111,128 @@ PUSHBACK_CUE_RE = re.compile(
 FIXED_ACK_RE = re.compile(r"^(?:fixed\s+in\b|pushed\s+`|addressed\s+in\b|done\b)", re.IGNORECASE)
 CHANGED_SYMBOL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"),
+    re.compile(r"^\s*export\s+const\s+([A-Za-z_][A-Za-z0-9_]{3,})\s*=\s*(?:async\s*)?\("),
     re.compile(r"^\s*export\s+(?:interface|type|class|enum|const)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"),
     re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]{3,})\s*\("),
     re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Z][A-Za-z0-9_]{3,})\s*\("),
-    re.compile(r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"),
+    re.compile(
+        r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"
+    ),
+    re.compile(
+        r"^\s*(?:public\s+|protected\s+)?(?:static\s+)?(?:async\s+)?([A-Za-z_][A-Za-z0-9_]{3,})\s*\([^;]*\{\s*$"
+    ),
 )
 SKIP_SYMBOL_NAMES = {
     "main", "test", "init", "setup", "default", "index", "config", "options", "props", "state",
 }
+CONTROL_SYMBOL_NAMES = {
+    "if", "else", "elif", "for", "foreach", "while", "switch", "case", "catch", "try", "finally",
+    "return", "function", "constructor", "with", "using", "when", "unless", "match", "guard", "loop",
+}
 
 
-def extract_changed_symbols(diff_text: str, max_symbols: int = 12) -> list[tuple[str, str]]:
+def _python_symbols_in_hunks(
+    path: str, line_numbers: set[int], worktree_root: str, max_symbols: int
+) -> list[str]:
+    """AST-resolve non-private `def`/`async def`/`class` (incl. methods) whose span covers a changed line."""
+    if not path.endswith(".py") or not line_numbers:
+        return []
+    source = _read_text(os.path.join(worktree_root, path), max_bytes=524288)
+    if not source:
+        return []
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    lo, hi = min(line_numbers), max(line_numbers)
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        name = node.name
+        if name.startswith("_"):
+            continue
+        start = getattr(node, "lineno", 0)
+        end = getattr(node, "end_lineno", None) or start
+        if start > hi or end < lo:
+            continue
+        if any(start <= ln <= end for ln in line_numbers):
+            names.append(name)
+            if len(names) >= max_symbols:
+                break
+    return names
+
+
+def extract_changed_symbols(
+    diff_text: str, max_symbols: int = 14, worktree_root: str = "."
+) -> list[tuple[str, str]]:
     """Return `[(symbol_name, defining_path)]` for public/exported declarations modified in `diff_text`."""
     if not diff_text:
         return []
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
     cur_path = ""
+    new_line = 0
+    touched: dict[str, set[int]] = {}
     for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            cur_path = ""
+            continue
         if raw.startswith("+++ b/"):
             cur_path = raw[6:].strip()
             continue
-        if not cur_path or IGNORED_RE.search(cur_path) or "/test" in cur_path or cur_path.startswith("test"):
+        if raw.startswith("@@"):
+            m = re.search(r"\+(\d+)", raw)
+            new_line = int(m.group(1)) if m else 0
             continue
-        if len(raw) < 2 or raw[0] not in ("+", "-") or raw.startswith(("+++", "---")):
+        if not cur_path or is_ignored_path(cur_path) or _is_test_path(cur_path):
             continue
+        if raw.startswith(" "):
+            new_line += 1
+            continue
+        if len(raw) < 2 or raw[0] not in ("+", "-"):
+            continue
+        if raw[0] == "+":
+            if new_line:
+                touched.setdefault(cur_path, set()).add(new_line)
+            new_line += 1
         code = raw[1:]
         for pat in CHANGED_SYMBOL_PATTERNS:
             m = pat.match(code)
             if not m:
                 continue
             sym = m.group(1)
-            if sym.lower() in SKIP_SYMBOL_NAMES or sym in seen:
+            if sym.lower() not in SKIP_SYMBOL_NAMES and sym.lower() not in CONTROL_SYMBOL_NAMES:
+                if sym not in seen:
+                    seen.add(sym)
+                    found.append((sym, cur_path))
+            break
+        if len(found) >= max_symbols:
+            return found
+
+    for path, line_numbers in touched.items():
+        for sym in _python_symbols_in_hunks(path, line_numbers, worktree_root, max_symbols):
+            if sym in seen:
                 continue
             seen.add(sym)
-            found.append((sym, cur_path))
+            found.append((sym, path))
             if len(found) >= max_symbols:
                 return found
     return found
+
+
+def _definition_snippet(source: str, sym: str) -> str:
+    """Return one short `interface`/`type`/`struct`/`class` definition line declaring `sym`."""
+    if not source:
+        return ""
+    pat = re.compile(
+        rf"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:public\s+|protected\s+)?(?:static\s+)?"
+        rf"(?:abstract\s+)?(?:interface|type|struct|class|trait|enum)\s+{re.escape(sym)}\b"
+    )
+    for ln in source.splitlines():
+        if pat.search(ln) and ln.strip():
+            return ln.strip()[:110]
+    return ""
 
 
 def build_downstream_caller_map(
@@ -764,7 +1242,7 @@ def build_downstream_caller_map(
     max_callers_per_symbol: int = 5,
 ) -> str:
     """Locate external `file:line` references outside `changed_paths` for modified declarations."""
-    symbols = extract_changed_symbols(diff_text)
+    symbols = extract_changed_symbols(diff_text, worktree_root=worktree_root)
     if not symbols:
         return ""
     changed_set = set(changed_paths)
@@ -812,21 +1290,32 @@ def build_downstream_caller_map(
                 hits_by_sym[s].append(f"`{rel_path}:{line_no}` (`{snippet[:90]}`)")
 
     lines: list[str] = []
+    source_cache: dict[str, str] = {}
     for sym, def_path in symbols:
         refs = hits_by_sym.get(sym) or []
-        if refs:
-            lines.append(f"- **`{sym}`** (modified in `{def_path}`) → external callers: " + ", ".join(refs))
-    return "\n".join(lines)[:2800]
+        if not refs:
+            continue
+        if def_path not in source_cache:
+            source_cache[def_path] = _read_text(os.path.join(worktree_root, def_path), max_bytes=262144)
+        def_line = _definition_snippet(source_cache[def_path], sym)
+        entry = f"- **`{sym}`** (modified in `{def_path}`) → external callers: " + ", ".join(refs)
+        if def_line:
+            entry += f" | definition: `{def_line}`"
+        lines.append(entry)
+    return "\n".join(lines)[:3400]
 
 
 def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None = None, max_items: int = 12) -> list[str]:
-    """Extract concise team learnings from closed/merged PR Huggy threads that received 👎 or maintainer pushback."""
-    items: list[str] = []
+    """Extract concise team learnings from closed/merged PR Huggy threads that received 👎, maintainer
+    pushback, or an implicit dismissal (thread resolved and PR merged with the flagged line untouched)."""
+    explicit: list[str] = []
+    implicit: list[str] = []
     seen_titles: set[str] = set()
     for pr_node in pr_nodes or []:
         if not pr_node or pr_node.get("number") == current_pr:
             continue
         pr_num = pr_node.get("number")
+        merged = (pr_node.get("state") or "").upper() == "MERGED"
         threads = ((pr_node.get("reviewThreads") or {}).get("nodes")) or []
         for t in threads:
             if not t:
@@ -840,6 +1329,11 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
                 continue
             downvotes = int(((first.get("reactions") or {}).get("totalCount")) or 0)
             human_pushback = ""
+            # A thread resolved *and* explicitly acknowledged ("Fixed in `sha`" / bot "Pushed `sha`")
+            # was addressed, so it is never an implicit wontfix signal.
+            acknowledged = any(
+                FIXED_ACK_RE.match(clean_body(r.get("body") or "", limit=220).strip()) for r in c_nodes[1:]
+            )
             for reply in c_nodes[1:]:
                 r_author = (reply.get("author") or {})
                 r_login = (r_author.get("login") or "").lower()
@@ -852,22 +1346,37 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
                 if not r_body or FIXED_ACK_RE.match(r_body) or r_body.startswith(("@huggy", "@pi", "/")):
                     continue
                 if PUSHBACK_CUE_RE.search(r_body):
-                    human_pushback = f"@{r_author.get('login')}: {r_body}"
+                    human_pushback = f"@{r_author.get('login')}: {redact_sensitive_tokens(r_body)}"
                     break
-            if downvotes <= 0 and not human_pushback:
+            # Merged with the thread resolved while the flagged line stayed untouched => implicit wontfix.
+            implicit_dismiss = (
+                not human_pushback
+                and not acknowledged
+                and downvotes <= 0
+                and merged
+                and t.get("isResolved") is True
+                and t.get("isOutdated") is False
+            )
+            if downvotes <= 0 and not human_pushback and not implicit_dismiss:
                 continue
             cleaned_finding = clean_body(first_body, limit=180).splitlines()
-            finding_head = next((ln.strip() for ln in cleaned_finding if ln.strip()), "")[:140]
+            finding_head = redact_sensitive_tokens(next((ln.strip() for ln in cleaned_finding if ln.strip()), "")[:140])
             dedupe_key = re.sub(r"[^a-z0-9]+", " ", finding_head.lower()).strip()[:60]
             if not dedupe_key or dedupe_key in seen_titles:
                 continue
             seen_titles.add(dedupe_key)
             path = t.get("path") or "repo"
+            if implicit_dismiss:
+                note = "Resolved without code change before merge (implicit wontfix/low-value)"
+                if len(implicit) < 4:
+                    implicit.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
+                continue
             note = human_pushback if human_pushback else "Maintainer reacted 👎 (dismissed as noise/unwanted)"
-            items.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
-            if len(items) >= max_items:
-                return items
-    return items
+            explicit.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
+            if len(explicit) >= max_items:
+                break
+    # Explicit human pushback / 👎 always outranks implicit-dismissal signals.
+    return (explicit + implicit)[:max_items]
 
 
 def fetch_repo_team_learnings(
@@ -879,7 +1388,7 @@ def fetch_repo_team_learnings(
 ) -> str:
     """Combine `.github/huggy-learnings.md` (from trusted base) with mined PR pushback learnings."""
     sections: list[str] = []
-    pinned_doc = load_base_git_file(".github/huggy-learnings.md", base_ref=base_ref).strip()
+    pinned_doc = redact_sensitive_tokens(load_base_git_file(".github/huggy-learnings.md", base_ref=base_ref)).strip()
     if pinned_doc:
         sections.append(pinned_doc[:4000])
     if owner and name and token:
@@ -907,6 +1416,58 @@ def fetch_repo_team_learnings(
     return "\n\n".join(sections).strip()
 
 
+BUGFIX_GREP_ARGS: tuple[str, ...] = (
+    "--grep=fix",
+    "--grep=revert",
+    "--grep=hotfix",
+    "--grep=race",
+    "--grep=security",
+)
+AI_AUTHOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("anthropic", re.compile(r"\b(?:claude|anthropic)\b", re.I)),
+    ("openai", re.compile(r"\b(?:codex|openai|chatgpt|gpt-[0-9oa-z]|gpt\b)", re.I)),
+    ("google", re.compile(r"\b(?:gemini|google\s+ai|bard)\b", re.I)),
+)
+AI_BRANCH_PREFIXES: tuple[tuple[str, str], ...] = (("claude/", "anthropic"), ("codex/", "openai"))
+
+
+def fetch_git_bugfix_history(
+    changed_paths: list[str], base_ref: str | None = None, max_files: int = 4
+) -> str:
+    """Return recent bugfix/revert/hotfix commits touching up to `max_files` changed paths ("" on error)."""
+    paths = [p for p in changed_paths if p and not is_ignored_path(p)][:max_files]
+    if not paths:
+        return ""
+    cmd = ["git", "log", base_ref or "HEAD", "-n", "6", "--oneline", "-i", *BUGFIX_GREP_ARGS, "--", *paths]
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=4)
+    except Exception:
+        return ""
+    lines = [redact_sensitive_tokens(ln.strip()) for ln in out.splitlines() if ln.strip()][:12]
+    return "\n".join(f"- `{ln}`" for ln in lines)[:1200]
+
+
+def detect_ai_author_family(data: dict) -> str:
+    """Detect the AI author family (`anthropic` / `openai` / `google`) behind a PR, else ""."""
+    pr = (((data.get("data") or {}).get("repository") or {}).get("pullRequest")) or {}
+    if not pr:
+        return ""
+    head_ref = (pr.get("headRefName") or "")
+    for prefix, family in AI_BRANCH_PREFIXES:
+        if head_ref.lower().startswith(prefix):
+            return family
+    parts = [((pr.get("author") or {}).get("login") or ""), head_ref, (pr.get("body") or "")[:4000]]
+    for c in ((pr.get("commits") or {}).get("nodes")) or []:
+        commit = (c or {}).get("commit") or {}
+        parts.append(commit.get("messageHeadline") or "")
+        parts.append((commit.get("messageBody") or "")[:1500])
+    blob = "\n".join(parts)
+    for family, pat in AI_AUTHOR_PATTERNS:
+        if pat.search(blob):
+            return family
+    return ""
+
+
 def format_pr_context(
     data: dict,
     comment_id: int | None = None,
@@ -924,6 +1485,8 @@ def format_pr_context(
     blast_radius: dict[str, int] | None = None,
     team_learnings: str = "",
     symbol_callers: str = "",
+    git_bugfix_history: str = "",
+    static_hints: str = "",
 ) -> str:
     pr = (((data.get("data") or {}).get("repository") or {}).get("pullRequest")) or {}
     if not pr:
@@ -1050,6 +1613,38 @@ def format_pr_context(
             symbol_callers.strip(),
         ]
 
+    risk_signals = scan_deterministic_risks(diff_text)
+    if risk_signals:
+        out += [
+            "",
+            "### Deterministic Risk Signals (Verify Callers & Rollout)",
+            "Detected mechanically from the diff. Confirm or refute each signal in context before reporting:",
+            "",
+            *risk_signals,
+        ]
+
+    if static_hints.strip():
+        out += [
+            "",
+            "### Static Analysis & Syntax Hints (Verify in Context — Never Copy Blindly)",
+            "Compiler/linter output can be stale, about generated code, or about lines untouched by this PR. Verify in context before reporting:",
+            "",
+            static_hints.strip(),
+        ]
+
+    if git_bugfix_history.strip():
+        out += [
+            "",
+            "### Recent Bugfix & Revert History on Touched Files",
+            "Earlier fix/revert/hotfix commits touched files in this PR — check whether this change reintroduces a bug that was already fixed:",
+            "",
+            git_bugfix_history.strip(),
+        ]
+
+    aspects = detect_diff_aspects(diff_text)
+    if aspects:
+        out += ["", "### Aspect-Specific Audit Checks", "", *aspects]
+
     if body:
         out += ["", "### Current PR Description", "", body]
     else:
@@ -1163,6 +1758,14 @@ def format_pr_context(
             else (f"`{path}:{end_l}`" if end_l else f"`{path}`")
         )
         flags = ["RESOLVED" if t.get("isResolved") else "OPEN"]
+        if t.get("isResolved") and not t.get("isOutdated"):
+            acked = any(
+                FIXED_ACK_RE.match(redact_sensitive_tokens(clean_body(c.get("body") or "", limit=220)).strip())
+                for c in c_nodes[1:]
+                if c
+            )
+            if not acked:
+                flags = ["RESOLVED — code unchanged (likely dismissed)"]
         if t.get("isOutdated"):
             flags.append("outdated")
         status_str = ", ".join(flags)
@@ -1341,12 +1944,14 @@ def main() -> int:
 
     symbol_callers = build_downstream_caller_map(diff_text, changed_paths)
     team_learnings = fetch_repo_team_learnings(owner, name, token, current_pr=pr, base_ref=trusted_ref)
+    git_bugfix_history = fetch_git_bugfix_history(changed_paths, base_ref=trusted_ref)
 
     data: dict = {}
     last_sha: str | None = None
     inc_diff = ""
     failed_ci_logs = ""
     extra_direct_issues: list[dict] = []
+    ai_author_family = ""
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -1368,6 +1973,7 @@ def main() -> int:
         extra_direct_issues = fetch_extra_direct_issues(
             repo, token, pr, existing_issue_nums, cand_issue_nums
         )
+        ai_author_family = detect_ai_author_family(data)
         md = format_pr_context(
             data,
             comment_id=comment_id,
@@ -1381,6 +1987,7 @@ def main() -> int:
             extra_direct_issues=extra_direct_issues,
             team_learnings=team_learnings,
             symbol_callers=symbol_callers,
+            git_bugfix_history=git_bugfix_history,
         )
     except Exception as exc:
         sys.stderr.write(f"warning: could not fetch PR context ({exc}); continuing without it\n")
@@ -1398,6 +2005,8 @@ def main() -> int:
                 "has_deep_label": has_deep_review_label(data),
                 "team_learnings": team_learnings,
                 "symbol_callers": symbol_callers,
+                "git_bugfix_history": git_bugfix_history,
+                "ai_author_family": ai_author_family,
             },
             mfh,
         )

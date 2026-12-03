@@ -303,7 +303,8 @@ Comment any of these in the **PR conversation**, inside an **inline diff review 
 | `review_timeout_minutes` | `auto` | Review timeout budget in minutes, or `auto` to scale dynamically with PR size (24m on small PRs up to 50m on massive multi-bundle PRs). |
 | `fix_timeout_minutes` | `25` | Per-attempt timeout in minutes for interactive `@huggy` / `@pi` / `/fix` commands (and `/describe`, `/improve`, `/ask`). |
 | `max_parallel_bundles` | `3` | Max concurrent Pi workers when reviewing large multi-bundle PRs (> 10 files or > 1,800 changed lines). |
-| `judge_pass` | `true` | Run an independent tool-free `0–100` confidence Judge pass (`≥ 80` inline cutoff) to drop false positives and duplicates. |
+| `judge_pass` | `true` | Run an independent repository-verified `0–100` confidence Judge pass (`≥ 80` inline cutoff) to drop false positives and duplicates. |
+| `review_lint_cmd` | `""` | Optional fast read-only lint/typecheck command run in an isolated secret-free environment so diagnostics on changed lines are passed to Huggy as hints (never posted as raw lint spam). |
 | `review_profile` | `chill` | `chill` posts `High`/`Medium` inline and collapses `Low` nitpicks inside the sticky summary; `assertive` posts all severities inline. |
 | `review_depth` | `standard` | `standard` runs one unified pass per bundle; `deep` runs parallel Logic/Callers + Security/Spec passes merged via the Judge. |
 | `skip_bots` | `true` | Skip automatic `pull_request` reviews when the PR author is a bot (e.g. Renovate, Dependabot). |

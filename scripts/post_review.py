@@ -166,6 +166,62 @@ def compute_finding_fingerprint(path: str, rest: str, body_text: str) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
 
 
+TRUNCATION_NOTE = "\n\n*(…review summary truncated to fit GitHub comment limit)*"
+FENCE_LINE_RE = re.compile(r"^\s*```")
+DETAILS_OPEN_RE = re.compile(r"<details\b", re.I)
+DETAILS_CLOSE_RE = re.compile(r"</details>", re.I)
+
+
+def _closing_markup(clipped: str) -> str:
+    """Return the exact markup needed to re-close fences/`<details>` blocks left open by `clipped`."""
+    closer = ""
+    fence_lines = sum(1 for line in clipped.splitlines() if FENCE_LINE_RE.match(line))
+    if fence_lines % 2 == 1:
+        closer += "\n```"
+    open_details = max(0, len(DETAILS_OPEN_RE.findall(clipped)) - len(DETAILS_CLOSE_RE.findall(clipped)))
+    return closer + "\n</details>" * open_details
+
+
+def truncate_preserving_marker(body: str, max_chars: int = 60000) -> str:
+    """Truncate an oversized comment body without ever corrupting its leading HTML dedup marker.
+
+    The first line (`<!-- pi-review ... -->` or `<!-- pi id=... -->`) is how later runs find and
+    update the same comment, so it is always preserved verbatim. Any code fence or `<details>` block
+    left open by the cut is closed again (nested blocks included) so the truncated body cannot
+    swallow the rest of the rendered thread, and the result never exceeds `max_chars`.
+    """
+    if max_chars <= 0:
+        return ""
+    if len(body) <= max_chars:
+        return body
+    first_line, sep, remainder = body.partition("\n")
+    if first_line.startswith(MARKER_PREFIX) or COMMENT_MARKER_RE.match(first_line):
+        head, rest = first_line + sep, remainder
+    else:
+        head, rest = "", body
+    budget = max_chars - len(head)
+    if budget <= len(TRUNCATION_NOTE):
+        return head[:max_chars]
+    keep = budget - len(TRUNCATION_NOTE)
+    # Narrow the slice until the closers it needs still fit: a smaller slice can drop the very fence
+    # or tag that required closing, so this converges in one or two passes (never negative).
+    for _ in range(4):
+        if keep <= 0:
+            return head[:max_chars]
+        fitted = budget - len(TRUNCATION_NOTE) - len(_closing_markup(rest[:keep]))
+        if fitted >= keep:
+            break
+        keep = fitted
+    if keep <= 0:
+        return head[:max_chars]
+    clipped = rest[:keep]
+    closer = _closing_markup(clipped)
+    result = head + clipped + closer + TRUNCATION_NOTE
+    if len(result) > max_chars:  # defensive: keep the hard cap even for adversarial markup
+        return (head + clipped)[: budget - len(TRUNCATION_NOTE)] + TRUNCATION_NOTE
+    return result
+
+
 def finalize_inline_comment(finding: dict, disarmed: bool = False) -> str:
     """Build final inline comment body, appending a collapsible `Prompt for AI Agents` when no 1-click suggestion exists."""
     comment_body = disarm_suggestion(finding["comment"]) if disarmed else finding["comment"]
@@ -190,7 +246,7 @@ def finalize_inline_comment(finding: dict, disarmed: bool = False) -> str:
             "</details>"
         )
         comment_body = comment_body.rstrip() + agent_block
-    return comment_body
+    return truncate_preserving_marker(comment_body, 60000)
 
 
 def should_autoresolve_thread(thread_node: dict, is_partial_coverage: bool = False) -> bool:
@@ -629,7 +685,8 @@ def main() -> int:
     with open(review_md_path, encoding="utf-8") as rfh:
         raw_text = rfh.read()
     cleaned_text, new_pr_desc = extract_pr_description(raw_text)
-    diff_text = open(f"{temp}/diff.patch", encoding="utf-8", errors="replace").read()
+    with open(os.path.join(temp, "diff.patch"), encoding="utf-8", errors="replace") as dfh:
+        diff_text = dfh.read()
     hunk_of = parse_diff_hunks(diff_text)
     try:
         verdict_line, intro_lines, findings = parse_review_markdown(cleaned_text, hunk_of)
@@ -782,7 +839,10 @@ def main() -> int:
         if skipped_existing:
             notes.append(f"{skipped_existing} open finding(s) on the diff from an earlier push.")
         if resolved_count:
-            notes.append(f"{resolved_count} addressed thread(s) resolved.")
+            if head_sha:
+                notes.append(f"{resolved_count} addressed thread(s) resolved in `{head_sha[:7]}`.")
+            else:
+                notes.append(f"{resolved_count} addressed thread(s) resolved.")
         if updated_desc:
             notes.append("Updated the PR description to match the current diff.")
         if notes:
@@ -800,7 +860,7 @@ def main() -> int:
     if fallback:
         body_parts += ["", "### Findings outside the diff hunks", "", "\n\n".join(fallback)]
 
-    sticky_body = "\n".join(body_parts)[:60000]
+    sticky_body = truncate_preserving_marker("\n".join(body_parts), 60000)
     issues_url = f"https://api.github.com/repos/{repo}/issues"
     comments = api("GET", f"{issues_url}/{pr}/comments?per_page=100") or []
     existing_id = next((c["id"] for c in comments if (c.get("body") or "").startswith(MARKER_PREFIX)), None)

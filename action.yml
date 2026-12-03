@@ -67,9 +67,13 @@ inputs:
     required: false
     default: "3"
   judge_pass:
-    description: "Run an independent tool-free fact-checker pass to drop hallucinated or duplicate findings."
+    description: "Run an independent repository-verified precision Judge pass to drop false positives and duplicate findings."
     required: false
     default: "true"
+  review_lint_cmd:
+    description: "Optional fast read-only lint/typecheck command run without secrets during review so diagnostics on changed lines are fed to Huggy as hints (never posted as raw lint spam)."
+    required: false
+    default: ""
   review_profile:
     description: "Noise profile: 'chill' (posts High/Medium inline and collapses Low nitpicks in the summary) or 'assertive' (posts all findings inline)."
     required: false
@@ -251,6 +255,7 @@ runs:
         PI_MAX_PARALLEL_BUNDLES: ${{ inputs.max_parallel_bundles }}
         PI_JUDGE_PASS: ${{ inputs.judge_pass }}
         PI_REVIEW_DEPTH: ${{ inputs.review_depth }}
+        PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091
