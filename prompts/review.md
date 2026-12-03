@@ -54,18 +54,24 @@ Rules of engagement:
   formatting/style trivia a formatter catches, issues silenced by an explicit ignore
   directive, or theoretical scale FUD on single-user scripts and tests.
 - **Framework & security precision (no false positives):**
-  - Never flag XSS in React/JSX/TSX text rendering (`{value}`, props, template literals)
-    unless the code actually uses `dangerouslySetInnerHTML`, `innerHTML`, `eval`, or an
-    unsafe `javascript:` / `data:` URL sink.
+  - Never flag XSS in escaped React/JSX/TSX text children (`{value}`, props, template
+    literals) — those are HTML-escaped. Do flag genuine HTML-parsing or script-executing
+    sinks: `dangerouslySetInnerHTML`, an un-sandboxed `<iframe srcDoc>`, DOM `innerHTML` /
+    `outerHTML` / `insertAdjacentHTML`, `eval`, or a `javascript:` / `data:` URL sink.
   - Never treat a client-side browser check (hidden button, disabled form, client
     redirect) as proof that server auth/permission enforcement is missing — auth
     boundaries live on the server/API; flag the server handler or name the missing
     server-side check.
-  - Never treat environment variables, local CLI arguments, or trusted `base`-branch
-    config files as untrusted remote attacker input without a reachable external source.
-  - Never flag memory-safety issues outside `C` / `C++` / Rust `unsafe`, and never flag
-    behavior the repo's target language/framework version already fixes (e.g. Go >= 1.22
-    loop-variable capture, Go >= 1.23 `time.Timer` GC).
+  - Never treat operator-configured environment variables, local CLI arguments, or
+    trusted `base`-branch config files as attacker-controlled **unless you can trace the
+    value to an untrusted source** (e.g. PR metadata/head content mapped into workflow
+    `env:`, or request data written into env). No traceable untrusted source, no finding.
+  - Never flag memory-safety bugs (buffer overflows, use-after-free) in memory-safe code
+    paths that use no `unsafe` block, raw pointer, or native FFI/JNI/cgo/ctypes primitive
+    (so C# `unsafe`, Swift `UnsafePointer`, Zig, and Go `unsafe.Pointer`/cgo stay in
+    scope), and never flag behavior the repo's target language/framework version already
+    fixes (e.g. Go >= 1.22 loop-declared `:=` iteration variables, Go >= 1.23
+    `time.Timer` GC — an outer variable reassigned with `=` still shares one variable).
   - Never flag random UUIDv4/v7 identifiers as enumerable IDORs without a concrete UUID
     leak path you can cite.
 - **Cover every file in `<review_files>`**, never attach findings to deleted (`-`) lines,

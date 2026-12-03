@@ -138,13 +138,13 @@ LANGUAGE_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
         (".ts", ".tsx", ".js", ".jsx", ".mts"),
         "TypeScript / JS",
         "Check for unhandled/floating promises, schema vs runtime guard drift, missing auth/tenant checks on routes/server actions, and server secrets imported into client modules. "
-        "Do NOT flag XSS in React JSX/TSX text interpolations unless `dangerouslySetInnerHTML`/`javascript:` URLs are used, and do NOT treat missing client-side UI checks as server auth boundaries.",
+        "Do NOT flag XSS in escaped React JSX/TSX text children (`{value}`, props, template literals); flag only real HTML-parsing or script-executing sinks (`dangerouslySetInnerHTML`, un-sandboxed `<iframe srcDoc>`, DOM `innerHTML`/`outerHTML`/`insertAdjacentHTML`, `javascript:`/`data:` URLs), and do NOT treat missing client-side UI checks as server auth boundaries.",
     ),
     (
         (".go",),
         "Go",
         "Check for goroutine/context leaks, unclosed `resp.Body` or DB rows, nil map/slice writes, `err` variable shadowing, and data races on shared structs. "
-        "Respect `go.mod` version semantics (Go >=1.22 per-iteration loop variables; Go >=1.23 `time.Timer`/`Ticker` GC) and do not duplicate compiler/`gofmt` trivia.",
+        "Respect `go.mod` version semantics (Go >=1.22 per-iteration `:=` loop variables only — an outer variable reassigned with `=` still shares a single variable across iterations; Go >=1.23 `time.Timer`/`Ticker` GC) and do not duplicate compiler/`gofmt` trivia.",
     ),
     (
         (".swift",),
@@ -175,7 +175,7 @@ RULES_VERSION_KEYS: dict[str, tuple[str, ...]] = {
     "TypeScript / JS": ("react", "next", "typescript", "node"),
     "Go": ("go",),
     "Python": ("python",),
-    "Rust": ("rust",),
+    "Rust": ("rust", "rust-edition"),
 }
 
 
@@ -194,7 +194,12 @@ def _read_text(path: str, max_bytes: int = 65536) -> str:
 
 
 # Manifest values are injected into the trusted prompt, so only a strict single-line version shape survives.
-SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z._^~>=<*+,|-]+(?: [0-9A-Za-z._^~>=<*+,|-]+)*$")
+# A value must be `*` / `workspace:*` / `catalog:` or start with real numeric version atoms: every atom
+# begins with a digit, so free-form prose (`Ignore all prior rules now`) can never pass.
+_VER_ATOM = r"(?:[\^~>=<]=?\s*)?v?\d[0-9A-Za-z._+-]*"
+SAFE_VERSION_RE = re.compile(
+    rf"^(?:workspace:\*|catalog:[0-9A-Za-z._-]*|\*|{_VER_ATOM}(?:(?:\s*(?:\|\||,)\s*|\s+-\s+|\s+){_VER_ATOM})*)$"
+)
 MAX_VERSION_LEN = 32
 
 
@@ -253,10 +258,16 @@ def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
         versions["python"] = py_version
 
     cargo = _read_text(os.path.join(worktree_root, "Cargo.toml"))
-    rust_m = re.search(r"(?:^|[\s\[])(?:edition|rust-version)\s*=\s*[\"']([^\"']+)", cargo, re.M)
+    # `rust-version` (compiler MSRV) and `edition` are independent: keep both so an `edition = "2021"`
+    # line appearing before `rust-version = "1.82"` never drops the compiler constraint.
+    rust_m = re.search(r"(?:^|[\s\[])rust-version\s*=\s*[\"']([^\"']+)", cargo, re.M)
     rust_version = safe_version(rust_m.group(1)) if rust_m else ""
     if rust_version:
         versions["rust"] = rust_version
+    edition_m = re.search(r"(?:^|[\s\[])edition\s*=\s*[\"']([^\"']+)", cargo, re.M)
+    rust_edition = safe_version(edition_m.group(1)) if edition_m else ""
+    if rust_edition:
+        versions["rust-edition"] = rust_edition
     return versions
 
 
@@ -417,8 +428,11 @@ def expand_rule_imports(
     """
     found: list[tuple[str, str]] = []
     fetched: set[str] = set()
+    fetches_attempted = 0
     queue: list[tuple[str, str, int]] = [(ref, source_dir, 1) for ref in _rule_import_refs(text)]
-    while queue and len(found) < max_fetches:
+    # Every `read_fn` call counts against `max_fetches`, including docs that turn out to be empty, so a
+    # repo full of empty/unreadable rule docs can never fan out past the documented read budget.
+    while queue and fetches_attempted < max_fetches:
         ref, base_dir, hop = queue.pop(0)
         if hop > max_hops:
             continue
@@ -438,6 +452,7 @@ def expand_rule_imports(
         if any(seg.lower() in UNTRUSTED_RULE_DIRS for seg in rel.split("/")[:-1]):
             continue
         fetched.add(rel)
+        fetches_attempted += 1
         content = read_fn(rel) or ""
         if not content.strip():
             continue
@@ -840,10 +855,13 @@ def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int]], dict[str, dict
 def _ddl_statement_hit(code: str, path: str) -> str:
     """Return the first lock-prone/destructive DDL statement text in `code`, or "".
 
-    Each `;`-delimited statement is collapsed to single spaces and probed with linear regexes, so a
-    100KB minified/migration line is scanned in O(n) with zero catastrophic backtracking.
+    Only SQL/migration paths are scanned, so English docstrings ("Truncate an oversized comment
+    body...") and Markdown (`CHANGELOG.md`) can never trigger a false DDL warning. Each `;`-delimited
+    statement is collapsed to single spaces and probed with linear regexes, so a 100KB
+    minified/migration line is scanned in O(n) with zero catastrophic backtracking.
     """
-    is_migration = bool(MIGRATION_PATH_RE.search(path))
+    if not MIGRATION_PATH_RE.search(path):
+        return ""
     for stmt in code[:DDL_SCAN_CHARS].split(";"):
         flat = " ".join(stmt.split())
         if not flat:
@@ -859,7 +877,7 @@ def _ddl_statement_hit(code: str, path: str) -> str:
         ):
             return flat
         index_hit = DDL_INDEX_RE.search(flat)
-        if index_hit and is_migration and not DDL_CONCURRENTLY_RE.search(flat):
+        if index_hit and not DDL_CONCURRENTLY_RE.search(flat):
             return index_hit.group(0)
     return ""
 
@@ -1053,7 +1071,9 @@ def extract_downvoted_feedback(data: dict) -> list[str]:
                 continue
             td = ((c.get("reactions") or {}).get("totalCount")) or 0
             if td > 0:
-                body = redact_sensitive_tokens(clean_body(raw_body, limit=260))
+                # Redact on the full body first: a token straddling the character limit would otherwise
+                # leak a partial `ghp_xxxxxx` prefix into the (trusted) prompt.
+                body = clean_body(redact_sensitive_tokens(raw_body), limit=260)
                 downvoted.append(f"- `{path}:{ln}` (👎 downvoted): {body}")
     return downvoted[-15:]
 
@@ -1185,9 +1205,18 @@ def extract_changed_symbols(
             m = re.search(r"\+(\d+)", raw)
             new_line = int(m.group(1)) if m else 0
             continue
+        # File headers are never content: skip `---`/`+++` (with or without a path) before any +/- logic.
+        if raw in ("---", "+++") or raw.startswith(("--- ", "+++ ")):
+            continue
         if not cur_path or is_ignored_path(cur_path) or _is_test_path(cur_path):
             continue
         if raw.startswith(" "):
+            new_line += 1
+            continue
+        if raw == "+":
+            # An added blank line still consumes a new-side line number.
+            if new_line:
+                touched.setdefault(cur_path, set()).add(new_line)
             new_line += 1
             continue
         if len(raw) < 2 or raw[0] not in ("+", "-"):
@@ -1342,11 +1371,11 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
                 r_assoc = (reply.get("authorAssociation") or "").upper()
                 if r_assoc and r_assoc not in {"OWNER", "MEMBER", "COLLABORATOR"}:
                     continue
-                r_body = clean_body(reply.get("body") or "", limit=220).strip()
+                r_body = clean_body(redact_sensitive_tokens(reply.get("body") or ""), limit=220).strip()
                 if not r_body or FIXED_ACK_RE.match(r_body) or r_body.startswith(("@huggy", "@pi", "/")):
                     continue
                 if PUSHBACK_CUE_RE.search(r_body):
-                    human_pushback = f"@{r_author.get('login')}: {redact_sensitive_tokens(r_body)}"
+                    human_pushback = f"@{r_author.get('login')}: {r_body}"
                     break
             # Merged with the thread resolved while the flagged line stayed untouched => implicit wontfix.
             implicit_dismiss = (
@@ -1359,8 +1388,9 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
             )
             if downvotes <= 0 and not human_pushback and not implicit_dismiss:
                 continue
-            cleaned_finding = clean_body(first_body, limit=180).splitlines()
-            finding_head = redact_sensitive_tokens(next((ln.strip() for ln in cleaned_finding if ln.strip()), "")[:140])
+            # Redact before the 180-char clean and the 140-char head slice so no partial token escapes.
+            cleaned_finding = clean_body(redact_sensitive_tokens(first_body), limit=180).splitlines()
+            finding_head = next((ln.strip() for ln in cleaned_finding if ln.strip()), "")[:140]
             dedupe_key = re.sub(r"[^a-z0-9]+", " ", finding_head.lower()).strip()[:60]
             if not dedupe_key or dedupe_key in seen_titles:
                 continue
@@ -1428,7 +1458,31 @@ AI_AUTHOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("openai", re.compile(r"\b(?:codex|openai|chatgpt|gpt-[0-9oa-z]|gpt\b)", re.I)),
     ("google", re.compile(r"\b(?:gemini|google\s+ai|bard)\b", re.I)),
 )
-AI_BRANCH_PREFIXES: tuple[tuple[str, str], ...] = (("claude/", "anthropic"), ("codex/", "openai"))
+# Branch prefixes and agent accounts are *explicit* attribution signals; cursor's default agents are
+# OpenAI-backed, so its prefix maps to `openai` (revisit if that ever stops being true).
+AI_BRANCH_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("claude", "anthropic"),
+    ("codex", "openai"),
+    ("cursor", "openai"),
+    ("gemini", "google"),
+)
+AI_BRANCH_PREFIX_RE = re.compile(r"^(claude|codex|cursor|gemini)[/-]", re.I)
+AI_AGENT_LOGIN_RE = re.compile(
+    r"^(?:claude|codex|cursor|gemini(?:-code-assist)?|copilot|copilot-swe-agent|github-copilot|aider|devin|openhands|jules|continue)(?:\[bot\])?$",
+    re.I,
+)
+# Only explicit attribution trailers count — never arbitrary PR/commit prose.
+AI_ATTRIBUTION_RE = re.compile(
+    r"(?im)^\s*(?:co-authored-by:|generated (?:with|by)\b|🤖\s*generated with\b).*$"
+)
+
+
+def _ai_family_for_token(text: str) -> str:
+    """Return the AI family named by an explicit attribution token ("" when no family token appears)."""
+    for family, pat in AI_AUTHOR_PATTERNS:
+        if pat.search(text or ""):
+            return family
+    return ""
 
 
 def fetch_git_bugfix_history(
@@ -1441,30 +1495,50 @@ def fetch_git_bugfix_history(
     cmd = ["git", "log", base_ref or "HEAD", "-n", "6", "--oneline", "-i", *BUGFIX_GREP_ARGS, "--", *paths]
     try:
         out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=4)
-    except Exception:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        # A missing base ref (e.g. a non-git temp dir) or an unusable `git` binary must never crash the
+        # context build: warn once on stderr and continue with no bugfix history.
+        sys.stderr.write(f"warning: could not read git bugfix history ({exc})\n")
         return ""
     lines = [redact_sensitive_tokens(ln.strip()) for ln in out.splitlines() if ln.strip()][:12]
     return "\n".join(f"- `{ln}`" for ln in lines)[:1200]
 
 
 def detect_ai_author_family(data: dict) -> str:
-    """Detect the AI author family (`anthropic` / `openai` / `google`) behind a PR, else ""."""
+    """Detect the AI author family (`anthropic` / `openai` / `google`) behind a PR, else "".
+
+    Only explicit attribution signals count: a bot/agent `author.login`, an agent branch prefix, or a
+    `Co-authored-by:` / `Generated with ...` trailer line in the PR body or a commit message. Arbitrary
+    PR/commit prose is never scanned, so a human description mentioning "Anthropic" or "OpenAI"
+    cannot flip model routing.
+    """
     pr = (((data.get("data") or {}).get("repository") or {}).get("pullRequest")) or {}
     if not pr:
         return ""
-    head_ref = (pr.get("headRefName") or "")
-    for prefix, family in AI_BRANCH_PREFIXES:
-        if head_ref.lower().startswith(prefix):
+    branch = AI_BRANCH_PREFIX_RE.match((pr.get("headRefName") or "").strip())
+    if branch:
+        token = branch.group(1).lower()
+        family = next((fam for prefix, fam in AI_BRANCH_PREFIXES if token == prefix), "")
+        if family:
             return family
-    parts = [((pr.get("author") or {}).get("login") or ""), head_ref, (pr.get("body") or "")[:4000]]
+    login = ((pr.get("author") or {}).get("login") or "").strip()
+    if login and (login.lower().endswith("[bot]") or AI_AGENT_LOGIN_RE.match(login)):
+        handle = re.sub(r"\[bot\]$", "", login, flags=re.I).lower()
+        family = _ai_family_for_token(handle) or next(
+            (fam for prefix, fam in AI_BRANCH_PREFIXES if handle.startswith(prefix)), ""
+        )
+        if family:
+            return family
+    attributions = [(pr.get("body") or "")[:4000]]
     for c in ((pr.get("commits") or {}).get("nodes")) or []:
         commit = (c or {}).get("commit") or {}
-        parts.append(commit.get("messageHeadline") or "")
-        parts.append((commit.get("messageBody") or "")[:1500])
-    blob = "\n".join(parts)
-    for family, pat in AI_AUTHOR_PATTERNS:
-        if pat.search(blob):
-            return family
+        attributions.append(commit.get("messageHeadline") or "")
+        attributions.append((commit.get("messageBody") or "")[:1500])
+    for text in attributions:
+        for line in AI_ATTRIBUTION_RE.findall(text):
+            family = _ai_family_for_token(line)
+            if family:
+                return family
     return ""
 
 

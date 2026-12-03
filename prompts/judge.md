@@ -11,8 +11,11 @@ Each candidate `[index]` was proposed by a finder agent. You are given:
   whenever a `High` or `Medium` candidate depends on facts outside the excerpt (e.g. a guard
   further down the function, a downstream caller in another file, or test coverage), run 1–2
   targeted `read` / `grep` checks against the repository and drop any claim disproved by the code.
-  The excerpt is the **enclosing function/class** around `start-end` (function-top guards,
-  parameter types, and trailing cleanup are visible) — read it fully before deciding.
+  The excerpt is the **enclosing function/class** around `start-end`, **clipped to ~72 lines**
+  (`>>` marks the targeted range), so function-top guards, parameter types, or a trailing
+  `finally`/cleanup in a long function can fall outside it. Whenever a candidate hinges on an
+  out-of-window guard, signature, or cleanup, run a targeted `read` before deciding instead of
+  assuming it is missing (or present).
   **Protected-subject tool mandate:** when a candidate involves concurrency/races,
   auth/injection, destructive migrations/data loss, or broken cross-file callers and the
   excerpt alone does not prove *or* disprove it, you MUST run 1–2 targeted `read` / `grep`
@@ -58,25 +61,34 @@ confidence before truncation, so a precisely scored real bug always outranks a m
    regressions), or repeats a `Low`/preference item from `Downvoted Minor Suggestions`
    (never suppress concrete `High`/`Medium` correctness or security defects). A thread
    labeled `[RESOLVED — code unchanged / dismissed]` was explicitly dismissed: do not
-   re-nag it unless the diff reintroduces a concrete defect.
+   re-nag its minor/`Low`/preference repeats **unless this PR introduced a concrete
+   `High`/`Medium` correctness or security defect that is still unfixed in the diff** —
+   reassess those and keep them.
 8. **Demands for unnecessary abstraction / bloat:** Demands new abstraction layers,
    wrappers, factories, or configuration options where the existing code is already clear,
    minimal, and safe (note: never treat a `shortcut:` comment newly added by the PR itself
    as an automatic pass if a concrete bug or security flaw is demonstrated).
 9. **Framework, version & security false-positive precedents:**
-   - **XSS in React/JSX/TSX text rendering** (`.tsx` / `.jsx`, `{value}`, props, template
-     literals) when neither `dangerouslySetInnerHTML` / `innerHTML` / `eval` nor an unsafe
-     `javascript:` / `data:` URL sink is used.
+   - **XSS in escaped React/JSX/TSX text children** (`.tsx` / `.jsx`, `{value}`, props,
+     template literals) when none of the real sinks is used: `dangerouslySetInnerHTML`, an
+     un-sandboxed `<iframe srcDoc>`, DOM `innerHTML` / `outerHTML` / `insertAdjacentHTML`,
+     `eval`, or a `javascript:` / `data:` URL.
    - **Missing auth/permission enforcement in client-side browser code:** auth boundaries
      live on the server/API; a hidden button, disabled form, or client-side redirect is not
      an auth finding. Require a concrete server handler that actually skips the check.
-   - **Environment variables, local CLI arguments, or trusted `base`-branch config files**
-     treated as untrusted remote attacker input with no reachable untrusted source.
+   - **Operator-configured environment variables, local CLI arguments, or trusted
+     `base`-branch config files** treated as attacker-controlled without a traced untrusted
+     source (e.g. PR metadata/head content mapped into workflow `env:`, or request data
+     written into env). No traced source, no finding.
    - **Random UUIDv4/v7 identifiers treated as enumerable IDORs** without a concrete, cited
      UUID leak path (a secret UUID is not enumerable).
-   - **Memory-safety bugs outside `C` / `C++` / Rust `unsafe`**, or language behavior the
-     repo's target version already fixed (e.g. Go >= 1.22 loop-variable capture, Go >= 1.23
-     `time.Timer` GC) or that a framework/handler already guarantees.
+   - **Memory-safety bugs (buffer overflows, use-after-free) in memory-safe code paths**
+     that use no `unsafe` block, raw pointer, or native FFI/JNI/cgo/ctypes primitive — so
+     C# `unsafe`, Swift `UnsafePointer`, Zig, and Go `unsafe.Pointer`/cgo remain in scope —
+     or language behavior the repo's target version already fixed (e.g. Go >= 1.22
+     loop-declared `:=` iteration variables only — an outer variable reassigned with `=`
+     still shares a single variable across iterations — Go >= 1.23 `time.Timer` GC) or that
+     a framework/handler already guarantees.
 
 ### Actions
 - **`"keep"`**: Finding passes verification (`confidence >= 65`) AND any ` ```suggestion `

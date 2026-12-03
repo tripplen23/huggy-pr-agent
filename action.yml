@@ -188,9 +188,18 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        rm -rf "$RUNNER_TEMP/pi-action"
-        mkdir -p "$RUNNER_TEMP/pi-action"
+        # An earlier run may have left `pi-action-pristine` root-owned and read-only (the static-hints
+        # step locks it down before handing control to the external lint command), so reset
+        # ownership/write bits before deleting it or this step aborts on a stale directory.
+        if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
+          command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+          chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+        fi
+        rm -rf "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
+        mkdir -p "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
         cp -R "$ACTION_PATH/scripts" "$ACTION_PATH/prompts" "$RUNNER_TEMP/pi-action/"
+        cp -R "$ACTION_PATH/scripts" "$ACTION_PATH/prompts" "$RUNNER_TEMP/pi-action-pristine/"
+        chmod -R a-w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
 
         git_basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
         git -c "http.$SERVER/.extraheader=AUTHORIZATION: basic $git_basic" \
@@ -236,6 +245,47 @@ runs:
         git config --local --unset-all "http.$SERVER/.extraheader" 2>/dev/null || true
         rm -f .git/FETCH_HEAD
 
+    - name: Collect diff-scoped static hints
+      if: steps.gate_review.outputs.go == 'true'
+      shell: bash
+      env:
+        PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
+      run: |
+        set -euo pipefail
+        # Credential-free by construction: no VCS token, no model API key, no GCP service account here.
+        rm -f "$RUNNER_TEMP/static-hints.md"
+        # `pi-action-pristine` is never left root-owned/read-only, and no staging copy survives, even
+        # when `--collect-hints` fails hard. `$HOME` permissions are never mutated: on a persistent
+        # self-hosted runner that would open every future job's home directory to `nobody`.
+        lint_ws=""
+        cleanup_hints() {
+          if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
+            command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+            chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+            rm -rf "$RUNNER_TEMP/pi-action"
+            mkdir -p "$RUNNER_TEMP/pi-action"
+            cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/"
+            rm -rf "$RUNNER_TEMP/pi-action-pristine"
+          fi
+          [ -n "$lint_ws" ] && rm -rf "$lint_ws" 2>/dev/null || true
+        }
+        trap cleanup_hints EXIT
+        if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
+          sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+          # Stage a throwaway worktree under `/tmp` (01777, world-traversable) with `.git` stripped so
+          # the `sudo -n -u nobody` probe can read the sources without ever needing `$HOME` (0750),
+          # `$RUNNER_TEMP`, or `.git`.
+          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX)
+          cp -a . "$lint_ws/"
+          rm -rf "$lint_ws/.git"
+          chmod -R a+rX "$lint_ws"
+          (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints)
+        else
+          python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints
+          git checkout -- . 2>/dev/null || true
+          git clean -ffd -q 2>/dev/null || true
+        fi
+
     - name: Run Pi (bundle finders)
       if: steps.gate_review.outputs.go == 'true'
       shell: bash
@@ -255,7 +305,6 @@ runs:
         PI_MAX_PARALLEL_BUNDLES: ${{ inputs.max_parallel_bundles }}
         PI_JUDGE_PASS: ${{ inputs.judge_pass }}
         PI_REVIEW_DEPTH: ${{ inputs.review_depth }}
-        PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091
@@ -313,14 +362,15 @@ runs:
         import os
         rp = os.path.join(os.environ["RUNNER_TEMP"], "review.md")
         p = open(rp, encoding="utf-8").read()
-        note = "\n> ⚠️ **Judge pass interrupted:** publishing unverified finder candidates from `--phase find`.\n"
-        lines = p.splitlines()
-        insert_at = 0
-        for i, ln in enumerate(lines):
-            if ln.startswith("**Effort:**") or ln.startswith("**Verdict:**"):
-                insert_at = i + 1
-        lines.insert(insert_at, note)
-        open(rp, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        if "Judge pass interrupted" not in p:
+            note = "\n> ⚠️ **Judge pass interrupted (partial coverage):** publishing unverified finder candidates from `--phase find`.\n"
+            lines = p.splitlines()
+            insert_at = 0
+            for i, ln in enumerate(lines):
+                if ln.startswith("**Effort:**") or ln.startswith("**Verdict:**"):
+                    insert_at = i + 1
+            lines.insert(insert_at, note)
+            open(rp, "w", encoding="utf-8").write("\n".join(lines) + "\n")
         '
         fi
         GIT_ATTR_SOURCE=base-tip git -c core.quotePath=false diff base HEAD > "$RUNNER_TEMP/diff.patch"
@@ -374,9 +424,17 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        rm -rf "$RUNNER_TEMP/pi-action"
-        mkdir -p "$RUNNER_TEMP/pi-action"
+        # Same stale-ownership reset as the `pull_request` flow: an aborted earlier step may have left
+        # `pi-action-pristine` root-owned and read-only.
+        if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
+          command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+          chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+        fi
+        rm -rf "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
+        mkdir -p "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
         cp -R "$ACTION_PATH/scripts" "$ACTION_PATH/prompts" "$RUNNER_TEMP/pi-action/"
+        cp -R "$ACTION_PATH/scripts" "$ACTION_PATH/prompts" "$RUNNER_TEMP/pi-action-pristine/"
+        chmod -R a-w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
 
         python3 "$RUNNER_TEMP/pi-action/scripts/prepare_command.py" authorize
         grep -qx "go=true" "$GITHUB_OUTPUT" || exit 0
@@ -453,6 +511,45 @@ runs:
       run: |
         set -euo pipefail
         eval "$SETUP_CMD"
+
+    - name: Collect diff-scoped static hints (command)
+      if: steps.prepare.outputs.go == 'true' && steps.prepare.outputs.already_handled != 'true' && steps.prepare.outputs.cmd == 'review'
+      shell: bash
+      env:
+        PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
+      run: |
+        set -euo pipefail
+        # Same credential-free, pre-checkout pristine script restoration as the `pull_request` flow:
+        # ownership/write bits are restored and both `pi-action-pristine` and the `/tmp` staging copy
+        # are cleaned up by an EXIT trap even when `--collect-hints` fails, and `$HOME` is never chmodded.
+        rm -f "$RUNNER_TEMP/static-hints.md"
+        lint_ws=""
+        cleanup_hints() {
+          if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
+            command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+            chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+            rm -rf "$RUNNER_TEMP/pi-action"
+            mkdir -p "$RUNNER_TEMP/pi-action"
+            cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/"
+            rm -rf "$RUNNER_TEMP/pi-action-pristine"
+          fi
+          [ -n "$lint_ws" ] && rm -rf "$lint_ws" 2>/dev/null || true
+        }
+        trap cleanup_hints EXIT
+        if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
+          sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
+          # World-traversable throwaway worktree under `/tmp` with `.git` stripped: the `nobody` probe
+          # never needs to traverse `$HOME`, `$RUNNER_TEMP`, or `.git`.
+          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX)
+          cp -a . "$lint_ws/"
+          rm -rf "$lint_ws/.git"
+          chmod -R a+rX "$lint_ws"
+          (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints)
+        else
+          python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints
+          git checkout -- . 2>/dev/null || true
+          git clean -ffd -q 2>/dev/null || true
+        fi
 
     - name: Run Pi (command)
       id: fix

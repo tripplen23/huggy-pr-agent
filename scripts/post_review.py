@@ -167,17 +167,57 @@ def compute_finding_fingerprint(path: str, rest: str, body_text: str) -> str:
 
 
 TRUNCATION_NOTE = "\n\n*(…review summary truncated to fit GitHub comment limit)*"
-FENCE_LINE_RE = re.compile(r"^\s*```")
+# GFM fence: 0-3 leading spaces, >= 3 backticks/tildes, then the info string.
+FENCE_LINE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 DETAILS_OPEN_RE = re.compile(r"<details\b", re.I)
 DETAILS_CLOSE_RE = re.compile(r"</details>", re.I)
+
+
+def _unclosed_fence(clipped: str) -> tuple[int, str, int, str] | None:
+    """Return `(line_index, fence_char, fence_len, info)` for the fence left open by `clipped`, else None.
+
+    GFM semantics: a fence opens on a line with 0-3 leading spaces followed by >= 3 backticks (with no
+    backtick in the info string) or >= 3 tildes, and closes only on a line with 0-3 leading spaces, the
+    same character, at least the same length, and nothing but optional whitespace after the run.
+    """
+    open_fence: tuple[int, str, int, str] | None = None
+    for idx, line in enumerate(clipped.splitlines()):
+        m = FENCE_LINE_RE.match(line)
+        if open_fence is None:
+            if not m:
+                continue
+            run, info = m.group(2), m.group(3)
+            if run[0] == "`" and "`" in info:
+                continue
+            open_fence = (idx, run[0], len(run), info.strip())
+        elif m and m.group(2)[0] == open_fence[1] and len(m.group(2)) >= open_fence[2] and not m.group(3).strip():
+            open_fence = None
+    return open_fence
+
+
+def _disarm_unclosed_suggestion(clipped: str) -> str:
+    """Strip the info string of an unclosed ` ```suggestion ` fence so a cut half-replacement can never
+    render as a 1-click GitHub commit button. Earlier, properly closed `suggestion` blocks stay intact."""
+    fence = _unclosed_fence(clipped)
+    if not fence or not fence[3].lower().startswith("suggestion"):
+        return clipped
+    idx, fence_char, fence_len, _ = fence
+    lines = clipped.splitlines(keepends=True)
+    if idx >= len(lines):
+        return clipped
+    line = lines[idx]
+    indent = line[: len(line) - len(line.lstrip(" "))]
+    newline = "\n" if line.endswith("\n") else ""
+    lines[idx] = indent + fence_char * fence_len + newline
+    return "".join(lines)
 
 
 def _closing_markup(clipped: str) -> str:
     """Return the exact markup needed to re-close fences/`<details>` blocks left open by `clipped`."""
     closer = ""
-    fence_lines = sum(1 for line in clipped.splitlines() if FENCE_LINE_RE.match(line))
-    if fence_lines % 2 == 1:
-        closer += "\n```"
+    fence = _unclosed_fence(clipped)
+    if fence:
+        closer += f"\n{fence[1] * fence[2]}"
     open_details = max(0, len(DETAILS_OPEN_RE.findall(clipped)) - len(DETAILS_CLOSE_RE.findall(clipped)))
     return closer + "\n</details>" * open_details
 
@@ -204,17 +244,18 @@ def truncate_preserving_marker(body: str, max_chars: int = 60000) -> str:
         return head[:max_chars]
     keep = budget - len(TRUNCATION_NOTE)
     # Narrow the slice until the closers it needs still fit: a smaller slice can drop the very fence
-    # or tag that required closing, so this converges in one or two passes (never negative).
-    for _ in range(4):
-        if keep <= 0:
-            return head[:max_chars]
-        fitted = budget - len(TRUNCATION_NOTE) - len(_closing_markup(rest[:keep]))
-        if fitted >= keep:
+    # or tag that required closing, so iterate until the closer set is stable (no fixed pass cap — a
+    # deeply nested block needs one pass per dropped block before the closers fit).
+    while keep > 0:
+        new_keep = budget - len(TRUNCATION_NOTE) - len(_closing_markup(rest[:keep]))
+        if new_keep >= keep:
             break
-        keep = fitted
+        keep = new_keep
     if keep <= 0:
-        return head[:max_chars]
-    clipped = rest[:keep]
+        # Degenerate budget: truncating `body` directly would leak the raw (unclosed `<details>`, live
+        # ```suggestion) markup from `rest`, so fall back to the marker + note only.
+        return (head + TRUNCATION_NOTE)[:max_chars]
+    clipped = _disarm_unclosed_suggestion(rest[:keep])
     closer = _closing_markup(clipped)
     result = head + clipped + closer + TRUNCATION_NOTE
     if len(result) > max_chars:  # defensive: keep the hard cap even for adversarial markup

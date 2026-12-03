@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import json
 import math
@@ -70,6 +71,23 @@ STATIC_HINT_ISOLATED_ENV_KEYS = ("HOME", "TMPDIR", "XDG_CACHE_HOME", "RUFF_CACHE
 STATIC_HINT_ADJACENT_LINES = 3
 STATIC_HINT_MAX_LINES = 12
 STATIC_HINT_MAX_CHARS = 2000
+STATIC_HINT_MAX_PY_BYTES = 1_000_000
+# Any of these being non-empty means the current process still holds live credentials, so it must not
+# hand control to an external `PI_REVIEW_LINT_CMD` (which would inherit them via `/proc/$PPID/environ`).
+CREDENTIAL_ENV_KEYS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "PI_API_KEY",
+    "PI_GCP_CREDENTIALS_JSON",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_API_KEY",
+    "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    "GOOGLE_OAUTH_ACCESS_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENCODE_API_KEY",
+)
 SCOPE_HEADER_RE = re.compile(
     r"^\s*(?:async\s+def|def|func|function|export|pub\s+fn|fn|class)\b"
 )
@@ -714,6 +732,17 @@ def _candidate_confidence(cand: dict) -> int:
         return 80
 
 
+def _optional_confidence(cand: dict) -> int | None:
+    """Emit the real Judge confidence for `--json-out`, or `None` when the candidate was never verified."""
+    raw = cand.get("confidence")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 def apply_judge_decisions(candidates: list[dict], decisions_obj: dict | None) -> list[dict]:
     """Filter, confidence-gate (`>=80` inline, `65..79` demoted to Low), and disarm candidates."""
     if not decisions_obj or not isinstance(decisions_obj.get("decisions"), list):
@@ -1080,32 +1109,41 @@ def _parse_static_diagnostics(raw: str) -> list[tuple[str, int, str]]:
     return diags
 
 
-def _compiled_pyc_paths(py_abs_paths: list[str]) -> set[str]:
-    """List bytecode files `py_compile` would write for these sources (so we can keep the worktree clean)."""
-    found: set[str] = set()
-    for abs_path in py_abs_paths:
-        cache_dir = os.path.join(os.path.dirname(abs_path), "__pycache__")
-        stem = os.path.splitext(os.path.basename(abs_path))[0]
-        try:
-            names = os.listdir(cache_dir)
-        except OSError:
-            continue
-        for name in names:
-            if name.startswith(f"{stem}.") and name.endswith(".pyc"):
-                found.add(os.path.join(cache_dir, name))
-    return found
+def _has_live_credentials_in_env(env: dict | None = None) -> bool:
+    """True when the process environment still holds a live credential that a child process could read.
+
+    External lint subprocesses inherit `/proc/$PPID/environ`, so a PR-controlled lint command must never
+    run from a process that has `PI_API_KEY`, `PI_GCP_CREDENTIALS_JSON`, or any VCS/model token in scope.
+    """
+    source = os.environ if env is None else env
+    keys = list(CREDENTIAL_ENV_KEYS)
+    api_key_env = (source.get("PI_API_KEY_ENV") or "").strip()
+    if api_key_env:
+        keys.append(api_key_env)
+    for key in dict.fromkeys(keys):
+        if (source.get(key) or "").strip():
+            return True
+    return False
 
 
-def _remove_new_pyc_files(py_abs_paths: list[str], pre_existing: set[str]) -> None:
-    """Delete only the `__pycache__` entries this run created; leaving the PR worktree untouched."""
-    for leftover in _compiled_pyc_paths(py_abs_paths) - pre_existing:
-        try:
-            os.remove(leftover)
-            cache_dir = os.path.dirname(leftover)
-            if not os.listdir(cache_dir):
-                os.rmdir(cache_dir)
-        except OSError:
-            continue
+def _unprivileged_user_available(worktree_root: str, runner, safe_env: dict[str, str]) -> bool:
+    """True when `sudo -n -u nobody` can read the worktree, so a custom lint command can be sandboxed.
+
+    Only probed for a real `subprocess.run`: test doubles must deterministically receive the plain
+    `["bash", "-lc", lint_cmd]` argv instead of depending on the host's sudoers configuration.
+    """
+    if runner is not subprocess.run or os.name != "posix" or not shutil.which("sudo"):
+        return False
+    try:
+        probe = runner(
+            ["sudo", "-n", "-u", "nobody", "test", "-r", os.path.abspath(worktree_root)],
+            capture_output=True,
+            timeout=3,
+            env=safe_env,
+        )
+    except Exception:
+        return False
+    return getattr(probe, "returncode", 1) == 0
 
 
 def collect_diff_static_hints(
@@ -1117,10 +1155,13 @@ def collect_diff_static_hints(
 ) -> str:
     """Run secret-free, read-only local syntax/lint probes and keep ONLY PR-diff-adjacent diagnostics.
 
-    Zero LLM tokens, zero third-party Python deps, and a strictly scrubbed subprocess environment
-    (`PATH`, `LANG`, `LC_ALL` only; `HOME`/`TMPDIR`/caches redirected into a throwaway directory).
-    Every probed path is resolved through `post_review.safe_worktree_file`, so symlink escapes are
-    dropped and the canonical absolute `/...` argument can never be parsed as a command-line flag.
+    Zero LLM tokens and zero third-party Python deps. Python syntax is validated with an in-process
+    `ast.parse` (the C parser executes no Python code, imports nothing from the PR tree, ignores
+    `sys.path`/`py_compile.py`/`sitecustomize.py`/`.pth`, and writes no `.pyc`). External probes use a
+    strictly scrubbed environment (`PATH`, `LANG`, `LC_ALL` only; `HOME`/`TMPDIR`/caches redirected into a
+    throwaway directory) and are refused entirely while the parent still holds live credentials.
+    Every probed path is resolved through `post_review.safe_worktree_file`, so symlink escapes are dropped
+    and the canonical absolute `/...` argument can never be parsed as a command-line flag.
     """
     changed = [p for p in dict.fromkeys(changed_paths or []) if p]
     if not changed:
@@ -1162,7 +1203,8 @@ def collect_diff_static_hints(
                 env=safe_env,
                 cwd=worktree_root,
             )
-        except Exception:
+        except Exception as exc:
+            sys.stderr.write(f"[static-hints] {cmd[0]} skipped: {exc}\n")
             return
         raw_chunks.append((proc.stdout or "") + "\n" + (proc.stderr or ""))
 
@@ -1175,31 +1217,76 @@ def collect_diff_static_hints(
     wf_abs = [on_disk[p] for p in wf_files]
     sh_abs = [on_disk[p] for p in sh_files]
 
-    # A fresh throwaway HOME/TMPDIR/cache keeps credentials and bytecode away from the runner and worktree.
-    with tempfile.TemporaryDirectory(prefix="huggy-lint-") as isolated_dir:
-        safe_env.update(scrubbed_static_env(isolated_dir))
+    # In-process `ast.parse`: the C parser never executes PR code and never writes bytecode, so it is the
+    # one probe that is always safe to run from the credential-holding review process.
+    for rel in py_files:
+        abs_path = on_disk[rel]
+        try:
+            with open(abs_path, "rb") as pfh:
+                raw_bytes = pfh.read(STATIC_HINT_MAX_PY_BYTES + 1)
+        except OSError:
+            continue
+        if len(raw_bytes) > STATIC_HINT_MAX_PY_BYTES:
+            continue
+        try:
+            ast.parse(raw_bytes, filename=rel)
+        except SyntaxError as exc:
+            line_no = exc.lineno or 1
+            raw_chunks.append(f"{rel}:{line_no}: SyntaxError: {exc.msg}")
+        except (ValueError, MemoryError, RecursionError):
+            continue
 
-        # `py_compile` needs no external tooling: it catches syntax/indentation errors immediately.
-        # `-B` + `PYTHONDONTWRITEBYTECODE=1` keep `__pycache__` out of the worktree; every path is an
-        # absolute `/...` from `safe_worktree_file`, so it can never be mistaken for a flag.
-        if py_abs:
-            before = _compiled_pyc_paths(py_abs)
-            _run(["python3", "-B", "-m", "py_compile", *py_abs], 10)
-            _remove_new_pyc_files(py_abs, before)
+    # Refuse every external probe while credentials are live: a child would inherit them.
+    if _has_live_credentials_in_env():
+        sys.stderr.write(
+            "[static-hints] Skipping external lint subprocesses while credentials are present in parent "
+            "environment; run `--collect-hints` in a credential-free step.\n"
+        )
+    else:
+        # A fresh throwaway HOME/TMPDIR/cache under `/tmp` keeps credentials and bytecode away from the
+        # runner and stays world-traversable when privileges drop to `nobody`.
+        base_tmp = "/tmp" if os.path.isdir("/tmp") else None
+        isolated_dir = tempfile.mkdtemp(prefix="huggy-lint-", dir=base_tmp)
+        ran_as_nobody = False
+        try:
+            safe_env.update(scrubbed_static_env(isolated_dir))
 
-        lint_cmd = (custom_lint_cmd or "").strip()
-        if lint_cmd:
-            _run(["bash", "-lc", lint_cmd], 20)
-        else:
-            if py_abs and shutil.which("ruff", path=safe_env.get("PATH")):
-                _run(["ruff", "check", "--output-format", "concise", "--", *py_abs], 20)
-            if wf_abs and shutil.which("actionlint", path=safe_env.get("PATH")):
-                # Go's `flag` package honours `--`; keep it so argument handling stays unambiguous.
-                _run(["actionlint", "--", *wf_abs], 20)
-            if sh_abs and shutil.which("shellcheck", path=safe_env.get("PATH")):
-                # ShellCheck's option parser has no portable `--` terminator, so the guarantee here is that
-                # every argument is a canonical `/...` path and therefore can never look like a flag.
-                _run(["shellcheck", "-f", "gcc", *sh_abs], 20)
+            lint_cmd = (custom_lint_cmd or "").strip()
+            if lint_cmd:
+                if _unprivileged_user_available(worktree_root, runner, safe_env):
+                    # Drop to `nobody` and re-apply `safe_env` past `sudo`'s `env_reset`/`secure_path`.
+                    ran_as_nobody = True
+                    try:
+                        os.chmod(isolated_dir, 0o1777)
+                    except OSError:
+                        pass
+                    env_kv = [f"{k}={v}" for k, v in sorted(safe_env.items())]
+                    _run(["sudo", "-n", "-u", "nobody", "--", "env", *env_kv, "bash", "-c", lint_cmd], 20)
+                else:
+                    _run(["bash", "-lc", lint_cmd], 20)
+            else:
+                # `--isolated`: auto-detected ruff never loads untrusted PR config files.
+                if py_abs and shutil.which("ruff", path=safe_env.get("PATH")):
+                    _run(["ruff", "check", "--isolated", "--output-format", "concise", "--", *py_abs], 20)
+                if wf_abs and shutil.which("actionlint", path=safe_env.get("PATH")):
+                    # Go's `flag` package honours `--`; keep it so argument handling stays unambiguous.
+                    _run(["actionlint", "--", *wf_abs], 20)
+                if sh_abs and shutil.which("shellcheck", path=safe_env.get("PATH")):
+                    # ShellCheck's option parser has no portable `--` terminator, so the guarantee here is that
+                    # every argument is a canonical `/...` path and therefore can never look like a flag.
+                    _run(["shellcheck", "-f", "gcc", *sh_abs], 20)
+        finally:
+            if ran_as_nobody:
+                try:
+                    runner(
+                        ["sudo", "-n", "-u", "nobody", "--", "rm", "-rf", isolated_dir],
+                        capture_output=True,
+                        timeout=5,
+                        env=safe_env,
+                    )
+                except Exception:
+                    pass
+            shutil.rmtree(isolated_dir, ignore_errors=True)
 
     seen: set[tuple[str, int, str]] = set()
     hints: list[str] = []
@@ -1257,7 +1344,8 @@ def write_json_summary(
                 "start": c.get("start"),
                 "end": c.get("end"),
                 "severity": c.get("severity"),
-                "confidence": _candidate_confidence(c),
+                # Never fabricate a confidence: `None` means the Judge pass did not verify this candidate.
+                "confidence": _optional_confidence(c),
                 "title": c.get("rest") or "",
                 "body": c.get("body_text") or "",
                 "published": id(c) in published_ids,
@@ -1274,9 +1362,53 @@ def write_json_summary(
         sys.stderr.write(f"Failed to write --json-out summary to {path}: {exc}\n")
 
 
+def collect_static_hints_step() -> int:
+    """`--collect-hints`: run the diff-scoped static probes in a credential-free step and persist the hints.
+
+    Runs BEFORE any model credential is loaded, so `PI_REVIEW_LINT_CMD` never coexists with `PI_API_KEY`
+    or `PI_GCP_CREDENTIALS_JSON`. The result is always written (even when empty) so the later review step
+    can trust its presence and never re-spawn an external probe from a credential-holding process.
+    """
+    temp = os.environ.get("RUNNER_TEMP", "/tmp")
+    diff_path = os.path.join(temp, "diff.patch")
+    meta_path = os.path.join(temp, "pr-meta.json")
+    hints_path = os.path.join(temp, "static-hints.md")
+    try:
+        with open(diff_path, encoding="utf-8", errors="replace") as dfh:
+            diff_text = dfh.read()
+    except OSError as exc:
+        sys.stderr.write(f"[static-hints] Could not read diff file {diff_path}: {exc}\n")
+        return 0
+    meta = {}
+    try:
+        meta = json.loads(read_text_file(meta_path) or "{}") or {}
+    except (ValueError, TypeError):
+        meta = {}
+    hints = ""
+    try:
+        parsed_files = fetch_pr_context.parse_annotated_files(diff_text, meta.get("gitattributes_globs") or [])
+        hints = collect_diff_static_hints(
+            diff_text,
+            [f["path"] for f in parsed_files],
+            worktree_root=".",
+            custom_lint_cmd=os.environ.get("PI_REVIEW_LINT_CMD") or "",
+        )
+    except Exception as exc:  # static hints must never break the step
+        sys.stderr.write(f"[static-hints] skipped: {exc}\n")
+    try:
+        with open(hints_path, "w", encoding="utf-8") as hfh:
+            hfh.write(hints)
+    except OSError as exc:
+        sys.stderr.write(f"[static-hints] Could not write {hints_path}: {exc}\n")
+        return 0
+    print(f"[static-hints] {len(hints.splitlines())} diff-adjacent diagnostic(s) collected.")
+    return 0
+
+
 def main() -> int:
     phase = "all"
     dry_run = False
+    collect_hints = False
     json_out_path = ""
     argv = sys.argv[1:]
     i_arg = 0
@@ -1296,7 +1428,12 @@ def main() -> int:
             json_out_path = arg.split("=", 1)[1].strip()
         elif arg == "--dry-run":
             dry_run = True
+        elif arg == "--collect-hints":
+            collect_hints = True
         i_arg += 1
+    # Runs credential-free and returns before any model credential is read into this process.
+    if collect_hints:
+        return collect_static_hints_step()
     # `--dry-run` (without an explicit single phase) runs find + judge end-to-end in one local invocation.
     dry_run_inline = bool(dry_run and phase not in ("find", "judge"))
 
@@ -1413,6 +1550,16 @@ def main() -> int:
             all_candidates, judge_failed = run_judge_verification(
                 all_candidates, deadline, security_attention=any_sec
             )
+        if judge_failed:
+            # Unverified finder candidates are partial coverage, not a clean full-coverage review:
+            # say so in the verdict/notes so `post_review.py` refuses to auto-resolve open threads.
+            has_partial = True
+            note = (
+                "> ⚠️ **Judge pass interrupted (partial coverage):** "
+                "publishing unverified finder candidates."
+            )
+            if note not in notes:
+                notes.append(note)
         max_findings = 8 if num_bundles == 1 else min(15, 6 + 2 * num_bundles)
         final_md = redact_secret(
             assemble_review_markdown(
@@ -1440,7 +1587,13 @@ def main() -> int:
         return 1 if judge_failed else 0
 
     brief_template = read_text_file(brief_template_path)
-    diff_text = read_text_file(diff_path)
+    # A missing/unreadable diff must never look like "no findings" (which would publish "looks good").
+    try:
+        with open(diff_path, encoding="utf-8", errors="replace") as dfh:
+            diff_text = dfh.read()
+    except OSError as exc:
+        sys.stderr.write(f"Could not read required diff file {diff_path}: {exc}\n")
+        return 1
     gitattributes_globs = meta.get("gitattributes_globs") or []
     failed_ci_logs = meta.get("failed_ci_logs") or ""
     extra_direct_issues = meta.get("extra_direct_issues") or []
@@ -1481,16 +1634,22 @@ def main() -> int:
         f"parallel={min(max_parallel, total_passes)}, budget={total_budget_sec // 60}m ({pool_desc})."
     )
 
+    # The credential-free `--collect-hints` step always writes this file; reading it here means the
+    # credential-holding review process never spawns an external lint subprocess.
+    static_hints_path = os.path.join(temp, "static-hints.md")
     static_hints = ""
-    try:
-        static_hints = collect_diff_static_hints(
-            diff_text,
-            [f["path"] for f in parsed_files],
-            worktree_root=".",
-            custom_lint_cmd=os.environ.get("PI_REVIEW_LINT_CMD") or "",
-        )
-    except Exception as exc:  # pragma: no cover - static hints must never break a review
-        sys.stderr.write(f"[static-hints] skipped: {exc}\n")
+    if os.path.isfile(static_hints_path):
+        static_hints = read_text_file(static_hints_path)
+    else:
+        try:
+            static_hints = collect_diff_static_hints(
+                diff_text,
+                [f["path"] for f in parsed_files],
+                worktree_root=".",
+                custom_lint_cmd=os.environ.get("PI_REVIEW_LINT_CMD") or "",
+            )
+        except Exception as exc:  # pragma: no cover - static hints must never break a review
+            sys.stderr.write(f"[static-hints] skipped: {exc}\n")
     if static_hints:
         print(f"[static-hints] {len(static_hints.splitlines())} diff-adjacent diagnostic(s) collected.")
     git_bugfix_history = meta.get("git_bugfix_history") or ""
@@ -1652,11 +1811,20 @@ def main() -> int:
             return 0
 
     if will_judge:
+        judge_deadline = deadline
+        if dry_run_inline:
+            # `--dry-run` runs find + judge inline, so the find wave must not eat the Judge budget.
+            judge_deadline = max(deadline, time.monotonic() + 240)
         all_candidates, judge_failed_all = run_judge_verification(
-            all_candidates, deadline, security_attention=any_sec
+            all_candidates, judge_deadline, security_attention=any_sec
         )
         if judge_failed_all:
-            notes.append("> ⚠️ **Judge pass interrupted:** publishing unverified finder candidates.")
+            notes.append(
+                "> ⚠️ **Judge pass interrupted (partial coverage):** "
+                "publishing unverified finder candidates."
+            )
+            # Unverified candidates are partial coverage, not a clean full-coverage review.
+            has_partial = True
 
     final_md = assemble_review_markdown(
         candidates=all_candidates,
