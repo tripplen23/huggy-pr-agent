@@ -1517,37 +1517,33 @@ def collect_diff_static_hints(
                     f"{nobody_cleanup_detail}\n"
                 )
 
+    # Single pass over BOTH budgets: an oversized diagnostic is skipped without consuming a line slot,
+    # so twelve oversized hints can never block a shorter thirteenth that still fits the char budget.
     seen: set[tuple[str, int, str]] = set()
-    hints: list[str] = []
+    out_lines: list[str] = []
+    used = 0
     all_diags = [
         *structured_diags,
         *(diag for raw in raw_chunks for diag in _parse_static_diagnostics(raw)),
     ]
     for raw_path, line_no, msg in all_diags:
         rel = _diag_path_to_rel(raw_path, worktree_root, rel_by_abs)
-        if rel not in on_disk:
-            continue
-        allowed = adjacent.get(rel)
-        if not allowed or line_no not in allowed:
+        if rel not in on_disk or line_no not in adjacent.get(rel, ()):
             continue
         key = (rel, line_no, msg)
         if key in seen:
             continue
         seen.add(key)
-        hints.append(f"- `{rel}:{line_no}` {msg}")
-        if len(hints) >= STATIC_HINT_MAX_LINES:
-            break
-    # Whole-line budget: slicing the joined blob would cut the final diagnostic mid-line and publish a
-    # truncated, misleading `path:line`, so accumulate complete lines until the next one would overflow.
-    out_lines: list[str] = []
-    used = 0
-    for hint in hints:
+        hint = f"- `{rel}:{line_no}` {msg}"
+        # Whole-hint budget: never publish a truncated, misleading `path:line`, so skip the oversized
+        # diagnostic and keep scanning instead of cutting the joined blob mid-line.
         cost = len(hint) + (1 if out_lines else 0)
         if used + cost > STATIC_HINT_MAX_CHARS:
-            # Skip this oversized diagnostic but keep scanning: a shorter later one may still fit.
             continue
         out_lines.append(hint)
         used += cost
+        if len(out_lines) >= STATIC_HINT_MAX_LINES:
+            break
     return "\n".join(out_lines)
 
 

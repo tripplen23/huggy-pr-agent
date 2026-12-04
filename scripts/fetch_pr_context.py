@@ -240,113 +240,120 @@ _TOML_ARRAY_HEADER_RE = re.compile(r"^\s*\[\[\s*([^\[\]]+?)\s*\]\]\s*$")
 _TOML_TABLE_HEADER_RE = re.compile(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*$")
 
 
-def _strip_toml_line_comment(line: str) -> str:
-    """Drop a trailing `# ...` comment that sits outside single-line quotes."""
-    out: list[str] = []
-    quote = ""
-    idx = 0
-    while idx < len(line):
-        ch = line[idx]
-        if quote:
-            if ch == "\\" and quote == '"' and idx + 1 < len(line):
-                out.append(line[idx : idx + 2])
-                idx += 2
-                continue
-            if ch == quote:
-                quote = ""
-            out.append(ch)
-            idx += 1
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-        elif ch == "#":
-            break
-        out.append(ch)
-        idx += 1
-    return "".join(out)
-
-
 def _parse_toml_tables(text: str) -> dict[str, str]:
     '''Split TOML `text` into `{normalized_table_name: body}`, statefully aware of TOML strings.
 
-    Only a line that *begins outside* a multiline string can be a table header or a top-level key, so a
-    `description = """ ... """` block can neither open a table nor leak keys into `[package]`. A trailing
-    `# comment` is stripped outside quotes, so `[package] # crate settings` is still `[package]`, and an
-    array-of-tables header (`[[bin]]`) closes the current table instead of inheriting it.
+    The whole document is walked by one character-level state machine (`normal`, `basic`, `lit`,
+    `ml_basic`, `ml_lit`, `comment`), so a multiline string can neither open a table nor leak keys into
+    `[package]`:
+
+    * multiline interiors are masked to spaces, so `description = """... edition = "2015" ..."""`
+      cannot shadow the real `edition` key below it, and a `\"""` escape keeps the string open;
+    * a `"""` / triple-single-quote that closes mid-line resumes `normal` scanning on the *rest of that
+      line*, so `["""a", """[workspace.package]"""]` masks the quoted header/keys instead of honouring
+      them;
+    * only a line that *begins* in `normal` state can be a table header or top-level key;
+    * a `# comment` is dropped outside every string type, so `[package] # crate settings` is `[package]`;
+    * an array-of-tables header (`[[bin]]`) closes the current table instead of inheriting it.
     '''
     bodies: dict[str, list[str]] = {}
     cur_table = ""
-    multiline = ""  # active multiline string delimiter: '"""' or "'''", else ""
-
-    def _advance_multiline_state(line: str) -> None:
-        """Walk one physical line inside a multiline string and clear `multiline` when it closes."""
-        nonlocal multiline
-        delimiter = multiline
-        idx = 0
-        while idx < len(line):
-            if delimiter == '"""' and line[idx] == "\\":
-                idx += 2  # `\"` never closes a multiline basic string
-                continue
-            if line.startswith(delimiter, idx):
-                multiline = ""
-                return
-            idx += 1
+    state = "normal"  # normal | basic | lit | ml_basic | ml_lit | comment
 
     for raw in (text or "").splitlines():
-        if multiline:
-            # A multiline-string body is data, never TOML structure: mask it so a
-            # `description = """ ... edition = "2015" ... """` block can neither open a table nor shadow
-            # the real `edition` key that follows it (the line-anchored key probe would otherwise read the
-            # quoted sample as the value and resolve the wrong edition).
-            _advance_multiline_state(raw)
-            bodies.setdefault(cur_table, []).append("")
-            continue
-        line = _strip_toml_line_comment(raw)
-        if _TOML_ARRAY_HEADER_RE.match(line):
-            cur_table = ""  # `[[bin]]` is an array of tables, not a member of the previous table
-            continue
-        m_table = _TOML_TABLE_HEADER_RE.match(line)
-        if m_table:
-            cur_table = re.sub(r"\s*\.\s*", ".", m_table.group(1).strip().strip("\"'"))
-            bodies.setdefault(cur_table, [])
-            continue
-        # Track a multiline string opened on this line (a single-line `"x"` / `'x'` never spans lines).
-        quote = ""
+        line_started_outside_ml = state == "normal"
+        out: list[str] = []
         idx = 0
-        while idx < len(line):
-            ch = line[idx]
-            if quote:
-                if ch == "\\" and quote == '"' and idx + 1 < len(line):
-                    idx += 2
+        end = len(raw)
+        while idx < end:
+            ch = raw[idx]
+            if state == "normal":
+                # Three-character delimiters are matched before a bare quote, so `"""` never opens a
+                # single-line `"..."` string (and `'''` never opens a `'...'` one).
+                if raw.startswith(_TRIPLE_DQ, idx):
+                    state = "ml_basic"
+                    idx += 3
                     continue
-                if ch == quote:
-                    quote = ""
+                if raw.startswith(_TRIPLE_SQ, idx):
+                    state = "ml_lit"
+                    idx += 3
+                    continue
+                if ch == '"':
+                    state = "basic"
+                elif ch == "'":
+                    state = "lit"
+                elif ch == "#":
+                    state = "comment"  # comments never span a physical newline
+                    break
+                out.append(ch)
                 idx += 1
                 continue
-            if ch == '"':
-                if line.startswith(_TRIPLE_DQ, idx):
-                    closing = line.find(_TRIPLE_DQ, idx + 3)
-                    if closing < 0:
-                        multiline = _TRIPLE_DQ
-                        break
-                    idx = closing + 3
-                else:
-                    quote = '"'
-                    idx += 1
+            if state == "comment":
+                idx += 1
                 continue
-            if ch == "'":
-                if line.startswith(_TRIPLE_SQ, idx):
-                    closing = line.find(_TRIPLE_SQ, idx + 3)
-                    if closing < 0:
-                        multiline = _TRIPLE_SQ
-                        break
-                    idx = closing + 3
-                else:
-                    quote = "'"
-                    idx += 1
+            if state == "basic":
+                if ch == "\\" and idx + 1 < end:
+                    out.append(raw[idx : idx + 2])  # an escape never closes the string
+                    idx += 2
+                    continue
+                if ch == '"':
+                    state = "normal"
+                out.append(ch)
+                idx += 1
                 continue
+            if state == "lit":
+                if ch == "'":
+                    state = "normal"
+                out.append(ch)
+                idx += 1
+                continue
+            if state == "ml_basic":
+                if ch == "\\":
+                    # `\"""` escapes one quote, so it does *not* close the multiline string.
+                    out.append(" ")
+                    if idx + 1 < end:
+                        out.append(" ")
+                    idx += 2
+                    continue
+                if raw.startswith(_TRIPLE_DQ, idx):
+                    # TOML v1.0 allows up to two extra adjacent quotes on the closing delimiter.
+                    idx += 3
+                    extra = 0
+                    while extra < 2 and idx < end and raw[idx] == '"':
+                        idx += 1
+                        extra += 1
+                    state = "normal"  # keep scanning the rest of this line, e.g. `""", """`
+                    continue
+                out.append(" ")
+                idx += 1
+                continue
+            # state == "ml_lit": no escapes at all, so every unescaped `'''` closes the string.
+            if raw.startswith(_TRIPLE_SQ, idx):
+                idx += 3
+                extra = 0
+                while extra < 2 and idx < end and raw[idx] == "'":
+                    idx += 1
+                    extra += 1
+                state = "normal"
+                continue
+            out.append(" ")
             idx += 1
-        bodies.setdefault(cur_table, []).append(raw)
+        if state in ("basic", "lit", "comment"):
+            state = "normal"  # single-line strings / comments never survive a newline
+        if line_started_outside_ml:
+            line = "".join(out)
+            if _TOML_ARRAY_HEADER_RE.match(line):
+                cur_table = ""  # `[[bin]]` is an array of tables, not a member of the previous table
+                continue
+            m_table = _TOML_TABLE_HEADER_RE.match(line)
+            if m_table:
+                cur_table = re.sub(r"\s*\.\s*", ".", m_table.group(1).strip().strip("\"'"))
+                bodies.setdefault(cur_table, [])
+                continue
+            bodies.setdefault(cur_table, []).append(line)
+            continue
+        # A line that begins inside a multiline string is data, never TOML structure.
+        bodies.setdefault(cur_table, []).append("")
     return {name: "\n".join(lines) for name, lines in bodies.items()}
 
 
@@ -562,7 +569,34 @@ RULE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 RULE_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 # One optional blockquote marker (`> ` with up to 3 leading spaces), peeled per nesting level.
 RULE_QUOTE_PREFIX_RE = re.compile(r"^ {0,3}> ?")
-RULE_INLINE_CODE_RE = re.compile(r"(`+)[^`]*?\1")
+# A complete CommonMark backtick code span, matched across line breaks: the opener run and the closer run
+# must have the same length and neither run may touch another backtick (`` `a``b` `` is not a span).
+RULE_INLINE_CODE_SPAN_RE = re.compile(r"(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)")
+# An ATX heading (`# Title`, indent <= 3) ends the paragraph above it.
+RULE_HEADING_RE = re.compile(r"^ {0,3}#")
+
+
+def _peel_n_quotes(line: str, levels: int) -> str:
+    """Strip at most `levels` leading blockquote markers from `line`."""
+    rest = line
+    for _ in range(max(0, levels)):
+        m_quote = RULE_QUOTE_PREFIX_RE.match(rest)
+        if not m_quote:
+            break
+        rest = rest[m_quote.end() :]
+    return rest
+
+
+def _quote_depth(line: str) -> tuple[int, str]:
+    """Return `(blockquote nesting depth, fully peeled line)`."""
+    depth = 0
+    rest = line
+    while True:
+        m_quote = RULE_QUOTE_PREFIX_RE.match(rest)
+        if not m_quote:
+            return depth, rest
+        rest = rest[m_quote.end() :]
+        depth += 1
 
 
 def _rule_import_refs(text: str) -> list[str]:
@@ -570,42 +604,69 @@ def _rule_import_refs(text: str) -> list[str]:
 
     The open fence keeps its character, length, and blockquote depth, so a ``` run nested inside a
     ````-delimited block can neither close the block nor re-enable `@path` imports, a blockquoted fence
-    only closes inside the same quote depth, 4-space-indented backticks are plain text, and `@path`
-    inside an inline backtick span or an invalid backtick fence (backtick in the info string) is code.
+    only closes in the container that opened it (a lazy blockquote end closes it too), 4-space-indented
+    backticks are plain text, and `@path` inside an inline backtick span or an invalid backtick fence
+    (backtick in the info string) is code. Paragraphs are buffered and only then scanned, because a code
+    span may open on one line and close on the next.
     """
     refs: list[str] = []
     open_fence: tuple[str, int, int] | None = None  # (fence_char, fence_len, blockquote_depth)
+    para_buf: list[str] = []
+    para_qdepth: int | None = None
+
+    def _flush_para() -> None:
+        """Scan the buffered paragraph as one unit, so cross-line code spans stay inactive."""
+        nonlocal para_buf, para_qdepth
+        if para_buf:
+            para = "\n".join(para_buf)
+            refs.extend(RULE_IMPORT_RE.findall(RULE_INLINE_CODE_SPAN_RE.sub(" ", para)))
+        para_buf = []
+        para_qdepth = None
+
     for ln in (text or "").splitlines():
-        stripped_ln = ln
-        quote_depth = 0
-        while True:
-            m_quote = RULE_QUOTE_PREFIX_RE.match(stripped_ln)
-            if not m_quote:
-                break
-            stripped_ln = stripped_ln[m_quote.end() :]
-            quote_depth += 1
+        quote_depth, inner = _quote_depth(ln)
         if open_fence is not None:
-            if quote_depth < open_fence[2]:
-                # The blockquote ended lazily, so the fenced block it contained ends with it.
+            fence_char, fence_len, fence_qdepth = open_fence
+            if quote_depth < fence_qdepth:
+                # The enclosing blockquote ended lazily, so the fenced block it contained ends with it;
+                # this line is ordinary content again.
                 open_fence = None
             else:
-                m_close = RULE_FENCE_CLOSE_RE.match(stripped_ln)
-                if m_close:
-                    marker = m_close.group(1)
-                    if marker[0] == open_fence[0] and len(marker) >= open_fence[1]:
-                        open_fence = None
+                _flush_para()
+                fence_line = _peel_n_quotes(ln, fence_qdepth)
+                # Only a fence in the *same* container can close the block: `> ~~~` never closes a root
+                # ``` fence, and a 1-deep fence needs the quote marker peeled before matching.
+                if quote_depth == fence_qdepth:
+                    m_close = RULE_FENCE_CLOSE_RE.match(fence_line)
+                    if m_close:
+                        marker = m_close.group(1)
+                        if marker[0] == fence_char and len(marker) >= fence_len:
+                            open_fence = None
                 continue
-        if stripped_ln.startswith(("    ", "\t")):
+        if not inner.strip():
+            _flush_para()
+            continue
+        if inner.startswith(("    ", "\t")):
+            _flush_para()
             continue  # 4-space / tab indented code block
-        m_open = RULE_FENCE_OPEN_RE.match(stripped_ln)
+        m_open = RULE_FENCE_OPEN_RE.match(inner)
         if m_open:
             marker = m_open.group(1)
             if marker[0] != "`" or "`" not in m_open.group(2):
+                _flush_para()
                 open_fence = (marker[0], len(marker), quote_depth)
                 continue
             # Backtick in the info string is not a fence opener: fall through so a real `@path` outside
             # inline code on this same line is still scanned.
-        refs.extend(RULE_IMPORT_RE.findall(RULE_INLINE_CODE_RE.sub(" ", stripped_ln)))
+        if RULE_HEADING_RE.match(inner):
+            _flush_para()
+            refs.extend(RULE_IMPORT_RE.findall(RULE_INLINE_CODE_SPAN_RE.sub(" ", inner)))
+            continue
+        if para_qdepth is not None and para_qdepth != quote_depth:
+            _flush_para()  # a paragraph never spans a blockquote-depth change
+        para_buf.append(inner)
+        para_qdepth = quote_depth
+    _flush_para()
     return refs
 
 
@@ -702,7 +763,11 @@ def collect_scoped_rules(
 
     def add_imports(doc_path: str, content: str) -> None:
         """Add every trusted `@path` doc imported by `content` (each doc at most once)."""
+        if used_chars >= max_chars:
+            return  # the rule-doc budget is spent: do not resolve (or read) another import
         for target, target_body in expand_rule_imports(content, read_fn, all_base_paths, posixpath.dirname(doc_path)):
+            if used_chars >= max_chars:
+                break
             if target not in seen_rule_docs:
                 seen_rule_docs.add(target)
                 add_section(target, target_body)
@@ -718,6 +783,9 @@ def collect_scoped_rules(
     # 0. `@path` imports inside root AGENTS.md / CLAUDE.md (the roots themselves are already in the system prompt)
     for root_doc in ("AGENTS.md", "CLAUDE.md"):
         if root_doc in all_base_paths:
+            # Mark the root doc as already delivered, so an `@AGENTS.md` / `@CLAUDE.md` import inside
+            # another doc can never re-add the system-prompt copy of it.
+            seen_rule_docs.add(root_doc)
             add_imports(root_doc, read_fn(root_doc))
 
     # 1. Root REVIEW.md and .github/copilot-instructions.md (root AGENTS.md/CLAUDE.md is already in system prompt)
@@ -886,6 +954,7 @@ def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | Non
     adds = 0
     dels = 0
     new_line = 0
+    in_hunk = False
 
     def flush_file():
         nonlocal file_buf, adds, dels, cur_path, skip_file
@@ -909,10 +978,11 @@ def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | Non
             flush_file()
             cur_path = None
             skip_file = False
+            in_hunk = False
             file_buf = [line]
-        elif line.startswith("--- "):
+        elif line.startswith("--- ") and not in_hunk:
             file_buf.append(line)
-        elif line.startswith("+++ "):
+        elif line.startswith("+++ ") and not in_hunk:
             p = line[4:].split("\t", 1)[0]
             if p.startswith('"') and p.endswith('"'):
                 p = codecs.escape_decode(p[1:-1].encode("utf-8"))[0].decode("utf-8", errors="replace")
@@ -924,6 +994,7 @@ def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | Non
                 skip_file = True
             file_buf.append(line)
         elif line.startswith("@@ "):
+            in_hunk = True
             m = re.search(r"\+(\d+)", line)
             if m:
                 new_line = int(m.group(1))
@@ -1139,6 +1210,62 @@ MIGRATION_PATH_RE = re.compile(
 )
 
 
+def _top_level_param_arity(line_from_open_paren: str) -> int | None:
+    """Count a function's parameters from the text right after its opening `(` (single line only).
+
+    Only the *top-level* separators count, so a default value (`options=(1, 2)`), an annotation
+    (`x: dict[str, int]`), or a quoted comma never inflates the arity. Angle brackets are deliberately
+    not tracked, because a default value may contain `x < 0` or an `->` return arrow. When the parameter
+    list does not close on this line the arity is unknown (`None`), which suppresses the drift warning
+    for a reformatted multi-line signature.
+    """
+    depth = 0
+    quote = ""
+    commas = 0
+    last_comma = -1
+    seen_content = False
+    idx = 0
+    end = len(line_from_open_paren)
+    while idx < end:
+        ch = line_from_open_paren[idx]
+        if quote:
+            if ch == "\\" and idx + 1 < end:
+                seen_content = True
+                idx += 2
+                continue
+            if ch == quote:
+                quote = ""
+            seen_content = True
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            seen_content = True
+            idx += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth > 0:
+                depth -= 1
+            elif ch == ")":
+                # The parameter list closed on this line: arity is known.
+                if not seen_content:
+                    return 0
+                if last_comma >= 0 and not line_from_open_paren[last_comma + 1 : idx].strip():
+                    return commas  # a trailing comma does not add an empty parameter
+                return commas + 1
+            else:
+                return None  # unbalanced brackets: not a parameter list we can reason about
+        elif ch == "," and depth == 0:
+            commas += 1
+            last_comma = idx
+        if not ch.isspace():
+            seen_content = True
+        idx += 1
+    return None  # the parameter list continues on a later line
+
+
 def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int | None]], dict[str, dict[str, int | None]]]:
     """Return `(removed, added)` maps of `path -> {symbol: arity}` (arity `-1` for types, `None` unknown).
 
@@ -1158,42 +1285,111 @@ def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int | None]], dict[st
                 continue
             if pat is SIG_TYPE_RE:
                 arity: int | None = -1
-            elif code[m.end(2) : m.end(2) + 1] == ")":
-                arity = len([p for p in m.group(2).split(",") if p.strip()])
             else:
-                arity = None  # parameter list continues on a later line
+                # Top-level separators only: a comma inside a default value, an annotation, or a quoted
+                # string is not a parameter boundary.
+                arity = _top_level_param_arity(code[m.start(2) :])
             bucket.setdefault(path, {})[name] = arity
             break
     return removed, added
 
 
 def _split_top_level_actions(text: str) -> list[str]:
-    """Split a SQL fragment on commas that sit outside parentheses (linear, no backtracking)."""
+    """Split a SQL fragment on commas outside parentheses and outside quotes (linear, no backtracking).
+
+    A quoted identifier may legally contain a comma (`ALTER TABLE t ADD COLUMN "a,b" integer NOT NULL`),
+    so `'...'` (with `''` as the escape) and `"..."` (with `""`) regions are skipped.
+    """
     actions: list[str] = []
     buf: list[str] = []
     depth = 0
-    for ch in text:
-        if ch == "(":
+    quote = ""
+    idx = 0
+    end = len(text)
+    while idx < end:
+        ch = text[idx]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                if idx + 1 < end and text[idx + 1] == quote:
+                    buf.append(quote)  # `''` / `""` is an escaped quote, not the end of the string
+                    idx += 2
+                    continue
+                quote = ""
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
             depth += 1
         elif ch == ")":
             depth = max(0, depth - 1)
         elif ch == "," and depth == 0:
             actions.append("".join(buf))
             buf = []
+            idx += 1
             continue
         buf.append(ch)
+        idx += 1
     actions.append("".join(buf))
     return [action for action in actions if action.strip()]
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """Replace `-- ...` and `/* ... */` comments that sit outside `'...'` / `"..."` with spaces.
+
+    Quote-aware so a `'-- not a comment'` literal and an escaped `''` / `""` quote survive intact, and
+    character-for-character in length so the offsets of the remaining text are unchanged.
+    """
+    out: list[str] = []
+    quote = ""
+    idx = 0
+    end = len(sql)
+    while idx < end:
+        ch = sql[idx]
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                if idx + 1 < end and sql[idx + 1] == quote:
+                    out.append(quote)
+                    idx += 2
+                    continue
+                quote = ""
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            idx += 1
+            continue
+        if sql.startswith("--", idx):
+            while idx < end and sql[idx] != "\n":
+                out.append(" ")
+                idx += 1
+            continue
+        if sql.startswith("/*", idx):
+            while idx < end and not sql.startswith("*/", idx):
+                out.append("\n" if sql[idx] == "\n" else " ")
+                idx += 1
+            for _ in range(min(2, end - idx)):
+                out.append(" ")
+                idx += 1
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
 
 
 def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
     """Return the first lock-prone/destructive DDL statement in `sql_text`, or "".
 
-    Each `;`-delimited statement is collapsed to single spaces and probed with linear regexes, so a
-    100KB minified/migration line is scanned in O(n) with zero catastrophic backtracking.
+    Comments are stripped first (quote-aware), so a commented-out `-- CREATE INDEX` or an inline
+    `-- use CONCURRENTLY in production` note can neither create nor excuse a hit. Each `;`-delimited
+    statement is then collapsed to single spaces and probed with linear regexes, so a 100KB
+    minified/migration line is scanned in O(n) with zero catastrophic backtracking.
     """
     destructive_re = DDL_DESTRUCTIVE_SQL_RE if sql_file else DDL_DESTRUCTIVE_CODE_RE
-    for stmt in sql_text[:DDL_SCAN_CHARS].split(";"):
+    for stmt in _strip_sql_comments(sql_text)[:DDL_SCAN_CHARS].split(";"):
         flat = " ".join(stmt.split())
         if not flat:
             continue
@@ -1235,6 +1431,40 @@ def _ddl_statement_hit(code: str, path: str) -> str:
         if hit:
             return hit
     return ""
+
+
+def _strip_sql_line_comment(line: str) -> str:
+    """Drop a `-- ...` comment that sits outside `'...'` / `"..."` on a single SQL line.
+
+    Quote-aware, so `SELECT '--'` keeps its literal, and it never touches a `/* ... */` block, which is
+    stripped later on the whole `;`-delimited statement (a block comment can span hunk lines).
+    """
+    out: list[str] = []
+    quote = ""
+    idx = 0
+    end = len(line)
+    while idx < end:
+        ch = line[idx]
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                if idx + 1 < end and line[idx + 1] == quote:
+                    out.append(quote)
+                    idx += 2
+                    continue
+                quote = ""
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            idx += 1
+            continue
+        if line.startswith("--", idx):
+            break
+        out.append(ch)
+        idx += 1
+    return "".join(out)
 
 
 def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) -> dict[str, list[str]]:
@@ -1294,8 +1524,11 @@ def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) ->
         if not cur_path or raw.startswith("\\") or raw.startswith("-") or raw[:1] not in ("+", " "):
             continue
         added = raw.startswith("+")
-        text = raw[1:]
-        if not text.strip() or text.strip().startswith("--"):
+        # `-- ...` comments are stripped *before* the `;` split, so a `;` mentioned in a comment never
+        # terminates the statement and `CREATE INDEX idx ON t (id) -- add CONCURRENTLY later` keeps the
+        # real statement (and therefore flags the missing CONCURRENTLY).
+        text = _strip_sql_line_comment(raw[1:])
+        if not text.strip():
             continue
         segments = text.split(";")
         for idx, segment in enumerate(segments):
@@ -1321,23 +1554,29 @@ def _scan_multiline_sql_string_ddl(
 
     A triple-quoted `op.execute(...)` block spanning several lines is invisible to the line-at-a-time pass,
     so whole hunks of `MIGRATION_PATH_RE` files that are not `.sql` are accumulated (bounded by
-    `SQL_STRING_HUNK_CHARS`) and re-scanned with `SQL_STRING_CALL_RE` once the hunk has an added line.
+    `SQL_STRING_HUNK_CHARS`) and re-scanned with `SQL_STRING_CALL_RE`. Only a call whose text spans a line
+    break *and* whose span overlaps a `+` line is reported, so an unchanged context
+    `op.execute("""...""")` in a hunk that merely added an import or a blank line stays silent, while
+    `op.execute(\n  "DROP TABLE t"\n)` is still scanned.
     '''
     hits: dict[str, list[str]] = {}
     cur_path = ""
     in_hunk = False
     buf: list[str] = []
     size = 0
-    hunk_has_add = False
+    added_spans: list[tuple[int, int]] = []  # character spans of `+` lines inside the accumulated hunk
 
     def _flush() -> None:
-        nonlocal buf, size, hunk_has_add
-        if hunk_has_add and cur_path:
+        nonlocal buf, size, added_spans
+        if added_spans and cur_path:
             text = "\n".join(buf)
             for match in SQL_STRING_CALL_RE.finditer(text):
+                if "\n" not in match.group(0):
+                    continue  # single-line calls are already covered line by line
+                start, stop = match.span()
+                if not any(start < span_end and stop > span_start for span_start, span_end in added_spans):
+                    continue  # purely pre-existing context: this hunk never touched the call
                 payload = next((group for group in match.groups() if group), "")
-                if "\n" not in payload:
-                    continue  # single-line payloads are already covered line by line
                 hit = _sql_ddl_hit(payload, sql_file=False)
                 if hit:
                     bucket = hits.setdefault(cur_path, [])
@@ -1345,7 +1584,7 @@ def _scan_multiline_sql_string_ddl(
                         bucket.append(hit)
         buf = []
         size = 0
-        hunk_has_add = False
+        added_spans = []
 
     for raw in (diff_text or "").splitlines():
         if raw.startswith("diff --git "):
@@ -1376,11 +1615,14 @@ def _scan_multiline_sql_string_ddl(
             continue
         if raw[:1] not in ("+", " "):
             continue
-        if raw.startswith("+"):
-            hunk_has_add = True
         if cur_path and size <= SQL_STRING_HUNK_CHARS:
-            buf.append(raw[1:])
-            size += len(raw) - 1
+            line_text = raw[1:]
+            if raw.startswith("+"):
+                # Offsets are tracked on the joined text (including this line's newline), so an added
+                # line — even a blank one — overlaps iff it sits inside `match.span()`.
+                added_spans.append((size, size + len(line_text) + 1))
+            buf.append(line_text)
+            size += len(line_text) + 1
     _flush()
     return hits
 
@@ -1697,7 +1939,8 @@ SKIP_SYMBOL_NAMES = {
 }
 CONTROL_SYMBOL_NAMES = {
     "if", "else", "elif", "for", "foreach", "while", "switch", "case", "catch", "try", "finally",
-    "return", "function", "constructor", "with", "using", "when", "unless", "match", "guard", "loop",
+    "except", "return", "function", "constructor", "with", "using", "when", "unless", "match", "guard",
+    "loop", "defer", "synchronized", "lock", "select",
 }
 
 

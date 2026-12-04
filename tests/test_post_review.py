@@ -4410,22 +4410,30 @@ const count = 1;
         )
         # Group/other permissions are read+traverse only (never world-readable `a+rX`), and the lock-down
         # applies to the private `src/` child so the `0700` mode `mktemp` gave `$lint_ws` is never
-        # overwritten by `.`'s `0755` while the copy is still in progress.
-        self.assertEqual(action_text.count('chmod -R u+rwX,g+rX,o-rwx "$lint_ws/src"'), 2)
+        # overwritten by a copy that ran with a wider umask.
+        self.assertEqual(action_text.count('chmod -R u+rwX,g+rX,g-w,o-rwx "$lint_ws/src"'), 2)
         self.assertNotIn('chmod -R u+rwX,g+rX,o-rwx "$lint_ws"', action_text)
         self.assertEqual(action_text.count('mkdir -p "$lint_ws/src"'), 2)
         self.assertEqual(action_text.count('chmod 0750 "$lint_ws"'), 2)
         self.assertEqual(action_text.count('chown "$(id -u):$nobody_grp" "$lint_ws"'), 2)
-        self.assertEqual(action_text.count('cp -a . "$lint_ws/src/"'), 2)
-        self.assertEqual(action_text.count('rm -rf "$lint_ws/src/.git"'), 2)
-        self.assertEqual(action_text.count('cd "$lint_ws/src" &&'), 2)
-        self.assertNotIn('cp -a . "$lint_ws/"', action_text)
+        # Both hint steps stage the workspace with `stage_tracked_checkout()` — a tracked-`HEAD` export —
+        # and never with `cp -a .`, which would carry `.git`, untracked files, and `.gitignore`d runner
+        # secrets (a persistent self-hosted runner's `.env`) into a directory `nobody` can read.
+        self.assertEqual(action_text.count('git archive --format=tar HEAD | tar -x -C "$lint_ws/src"'), 2)
+        self.assertEqual(action_text.count("stage_tracked_checkout() {"), 2)
+        self.assertEqual(action_text.count("! stage_tracked_checkout \\"), 4)
+        self.assertEqual(action_text.count('cp -a . "$lint_ws/src/"'), 0)
+        self.assertEqual(action_text.count('cp -a . "$lint_ws/"'), 0)
+        self.assertNotIn('rm -rf "$lint_ws/src/.git"', action_text)
+        self.assertEqual(action_text.count('cd "$lint_ws/src" &&'), 4)
         self.assertNotIn("a+rX", action_text)
-        # Worktree state the caller prepared before the hint step is preserved: the restore only runs
-        # when hint collection actually changed the checkout.
-        self.assertEqual(
-            action_text.count('dirty_before=$(git status --porcelain 2>/dev/null || true)'), 2
-        )
+        # Neither a `git checkout -- .` nor a `git clean` runs in the hint steps any more: the tracked
+        # export is disposable, so caller worktree state is preserved by construction instead of restored
+        # from a `dirty_before` snapshot that ignored untracked/ignored files.
+        self.assertEqual(action_text.count("dirty_before"), 0)
+        self.assertNotIn("git status --porcelain", action_text)
+        # Every guarded `rm -rf` in the trap keeps `set -e` from aborting before the cleanup completes.
+        self.assertEqual(action_text.count('rm -rf "$RUNNER_TEMP/pi-action-pristine" || {'), 2)
         self.assertNotIn("$HOME\" \"$(dirname", action_text)
         pristine_rm = 'rm -rf "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"'
         segments = action_text.split(pristine_rm)
@@ -4933,6 +4941,9 @@ const count = 1;
                 self.assertEqual(control_cmds[0][:6], ["sudo", "-n", "-u", "nobody", "--", "env"])
                 self.assertEqual(control_cmds[0][-3:], ["bash", "-c", lint_cmd])
                 self.assertIn("`pkg/ok.py:1`", control_hints)
+                # CR #14: the caller's own environment is the baseline, so the assertions below hold even
+                # when the suite is launched from a shell that already exported `CUSTOM_ORG_SECRET`.
+                orig_custom = os.environ.get("CUSTOM_ORG_SECRET")
                 # CR #17: `mock.patch.dict` restores the caller environment even when an assertion fails,
                 # so a regression can never leak `CUSTOM_ORG_SECRET` into the rest of the suite.
                 with mock.patch.dict(
@@ -4946,10 +4957,32 @@ const count = 1;
                         custom_lint_cmd=lint_cmd,
                         runner=gate_runner,
                     )
-                self.assertEqual(os.environ.get("CUSTOM_ORG_SECRET"), None)
+                # CR #14: restored to the caller's value (absent here), never left at the patched `live`.
+                self.assertEqual(os.environ.get("CUSTOM_ORG_SECRET"), orig_custom)
+                self.assertNotEqual(os.environ.get("CUSTOM_ORG_SECRET"), "live")
+                self.assertEqual(os.environ.get("PI_API_KEY_ENV"), None)
+                # CR #14b: a secret the caller ALREADY exported is restored to that prior value — the
+                # nested `patch.dict` must not delete it on exit.
+                with mock.patch.dict(
+                    os.environ,
+                    {"PI_API_KEY_ENV": "CUSTOM_ORG_SECRET", "CUSTOM_ORG_SECRET": "caller-prior"},
+                ):
+                    self.assertTrue(run_review._has_live_credentials_in_env())
+                    with mock.patch.dict(os.environ, {"CUSTOM_ORG_SECRET": "live"}):
+                        self.assertTrue(run_review._has_live_credentials_in_env())
+                        gated_prior = run_review.collect_diff_static_hints(
+                            diff,
+                            ["pkg/ok.py"],
+                            worktree_root=str(worktree),
+                            custom_lint_cmd=lint_cmd,
+                            runner=gate_runner,
+                        )
+                    self.assertEqual(os.environ.get("CUSTOM_ORG_SECRET"), "caller-prior")
+                self.assertEqual(os.environ.get("CUSTOM_ORG_SECRET"), orig_custom)
                 self.assertEqual(os.environ.get("PI_API_KEY_ENV"), None)
         self.assertEqual(gate_cmds, [])
         self.assertEqual(gated, "")
+        self.assertEqual(gated_prior, "")
 
     def test_v123_judge_excerpt_budget_hint_boundary_and_json_redaction(self):
         """CR #12/#13/#14: bounded Judge excerpts, whole-line hint budget, redacted JSON titles."""
@@ -5598,6 +5631,407 @@ const count = 1;
         partial_cut = post_review.truncate_preserving_marker(partial_tag, 60000)
         self.assertLessEqual(len(partial_cut), 60000)
         self.assertEqual(partial_cut.count("</details>"), 0)
+
+    def test_v125_cargo_toml_same_line_reopen_and_escaped_triple_quote(self):
+        '''CR #4/#5: `""", """` closes *and re-opens* on one line, and `\"""` never closes at all.'''
+        import tempfile
+
+        # CR #4: a multiline string that closes and immediately RE-OPENS on the same physical line stays
+        # open, so the `[workspace.package]` header and `edition = "2015"` below it are string data. In a
+        # virtual workspace (no `[package]` at all) a leaked `edition` in `[workspace.package]` would win
+        # outright, so the manifest must resolve to *no* edition.
+        reopened = (
+            "[workspace]\n"
+            'members = ["a"]\n'
+            "\n"
+            "[workspace.package]\n"
+            'license = "MIT"\n'
+            'arr = ["""a\n'
+            '""", """\n'
+            "[workspace.package]\n"
+            'edition = "2015"\n'
+            '"""]\n'
+        )
+        tables = fetch_pr_context._parse_toml_tables(reopened)
+        self.assertIn("workspace.package", tables)
+        self.assertIn('license = "MIT"', tables["workspace.package"])
+        # The quoted header and the quoted key are masked, so neither reaches the real table body.
+        self.assertNotIn('edition = "2015"', tables["workspace.package"])
+        self.assertNotIn("package", tables)
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "Cargo.toml").write_text(reopened, encoding="utf-8")
+            versions = fetch_pr_context.detect_stack_versions(tmp)
+        self.assertNotIn("rust-edition", versions)
+
+        # CR #5: an escaped quote (`\"""`) is data inside a multiline basic string, so the `description`
+        # it sits in stays open. The quoted `edition = "2015"` is therefore data and the real `edition =
+        # "2021"` below the closing delimiter wins.
+        escaped = (
+            "[package]\n"
+            'name = "demo"\n'
+            'description = """example: \\"""\n'
+            'edition = "2015"\n'
+            '"""\n'
+            'edition = "2021"\n'
+        )
+        escaped_tables = fetch_pr_context._parse_toml_tables(escaped)
+        self.assertEqual(escaped_tables["package"].count('edition = "'), 1)
+        self.assertNotIn('edition = "2015"', escaped_tables["package"])
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "Cargo.toml").write_text(escaped, encoding="utf-8")
+            escaped_versions = fetch_pr_context.detect_stack_versions(tmp)
+        self.assertEqual(escaped_versions.get("rust-edition"), "2021")
+
+    def test_v125_rule_imports_fence_container_and_multiline_code_span(self):
+        """CR #6/#7 + Huggy Nit #1/#3: quoted fences, cross-line code spans, and budgeted imports."""
+        # CR #6: `> ~~~` lives in a deeper blockquote container, so it can neither close the root `~~~md`
+        # fence nor re-enable imports — `@docs/example.md` is fenced code and is never imported.
+        root_fence = "~~~md\n> ~~~\n@docs/example.md\n~~~\n@docs/real.md\n"
+        self.assertEqual(fetch_pr_context._rule_import_refs(root_fence), ["docs/real.md"])
+        # CR #7: the mirrored case — a `> ~~~md` fence IS closed by `> ~~~` in the same container, so
+        # imports resume on the following lines.
+        quoted_fence = "> ~~~md\n> @docs/quoted.md\n> ~~~\n@docs/after.md\n"
+        self.assertEqual(fetch_pr_context._rule_import_refs(quoted_fence), ["docs/after.md"])
+        # Huggy Nit #1: a code span that opens on one line and closes on the next is ONE span, so the
+        # `@path` inside it stays inactive while the real trailing import still resolves.
+        multiline_span = "Use ``example\n@docs/example.md`` and @docs/real.md\n"
+        self.assertEqual(fetch_pr_context._rule_import_refs(multiline_span), ["docs/real.md"])
+
+        # Huggy Nit #1 (documents): `@AGENTS.md` imported from REVIEW.md must not re-add the root doc that
+        # already ships in the system prompt.
+        base_files = {
+            "AGENTS.md": "root agent rules",
+            "REVIEW.md": "See @AGENTS.md for the rules.\n",
+        }
+        scoped = fetch_pr_context.collect_scoped_rules(["src/app.py"], base_files=base_files)
+        self.assertIn("#### `REVIEW.md`", scoped)
+        self.assertNotIn("#### `AGENTS.md`", scoped)
+        self.assertEqual(scoped.count("root agent rules"), 0)
+
+        # Huggy Nit #3: once the char budget is spent, trailing imports are neither resolved nor READ.
+        reads: list[str] = []
+
+        class _CountingFiles(dict):
+            def get(self, key, default=None):
+                reads.append(key)
+                return super().get(key, default)
+
+        budget_files = _CountingFiles(
+            {
+                "REVIEW.md": ("R" * 400) + "\n@docs/a.md\n@docs/b.md\n",
+                "docs/a.md": "A" * 100,
+                "docs/b.md": "B" * 100,
+            }
+        )
+        clipped = fetch_pr_context.collect_scoped_rules(
+            ["src/app.py"], base_files=budget_files, max_chars=50
+        )
+        self.assertEqual(reads, ["REVIEW.md"])
+        self.assertNotIn("docs/a.md", clipped)
+        self.assertNotIn("docs/b.md", clipped)
+        # Control: with budget to spare both imports are read and rendered, so the assertion above is
+        # about the exhausted budget and not about imports never resolving at all.
+        reads.clear()
+        full = fetch_pr_context.collect_scoped_rules(
+            ["src/app.py"], base_files=budget_files, max_chars=24000
+        )
+        self.assertEqual(reads, ["REVIEW.md", "docs/a.md", "docs/b.md"])
+        self.assertIn("`docs/a.md`", full)
+        self.assertIn("`docs/b.md`", full)
+
+    def test_v125_signature_arity_sql_actions_and_multiline_calls(self):
+        """CR #8-#11 + Huggy Inline #15: default values, quoted identifiers, SQL comments, call spans."""
+
+        def sql_diff(path: str, body_lines: list[str]) -> str:
+            head = [f"diff --git a/{path} b/{path}", f"+++ b/{path}", f"@@ -0,0 +1,{len(body_lines)} @@"]
+            return "\n".join(head + ["+" + line for line in body_lines]) + "\n"
+
+        def py_diff(path: str, before: str, after: str) -> str:
+            return (
+                f"diff --git a/{path} b/{path}\n"
+                f"+++ b/{path}\n"
+                "@@ -1,1 +1,1 @@\n"
+                f"-{before}\n"
+                f"+{after}\n"
+            )
+
+        # CR #8: a comma inside a default value is not a parameter boundary, so widening the default
+        # tuple is NOT an arity change (and must not warn about callers).
+        bumped_default = py_diff(
+            "src/api.py", "def configure(options=(1, 2)):", "def configure(options=(1, 2, 3)):"
+        )
+        self.assertEqual(fetch_pr_context.scan_deterministic_risks(bumped_default), [])
+        # ...while a genuinely added parameter is still reported.
+        widened = py_diff("src/api.py", "def configure(a):", "def configure(a, b):")
+        arity_risks = fetch_pr_context.scan_deterministic_risks(widened)
+        self.assertEqual(len(arity_risks), 1, arity_risks)
+        self.assertIn("changed parameters", arity_risks[0])
+
+        # CR #9: a comma inside a quoted identifier is not a top-level ALTER action separator, so the
+        # `NOT NULL` audit still sees the added column.
+        quoted_ident = fetch_pr_context.scan_deterministic_risks(
+            sql_diff("db/0012_plan.sql", ['ALTER TABLE t ADD COLUMN "a,b" integer NOT NULL;'])
+        )
+        self.assertEqual(len(quoted_ident), 1, quoted_ident)
+        self.assertIn("ALTER TABLE … NOT NULL without DEFAULT", quoted_ident[0])
+
+        # CR #10: `-- use CONCURRENTLY in production` is a comment: it can neither excuse the index (the
+        # note sits on the line before `;`) nor hide it.
+        commented_index = fetch_pr_context.scan_deterministic_risks(
+            sql_diff(
+                "db/0013_idx.sql",
+                ["CREATE INDEX idx ON t (id) -- use CONCURRENTLY in production", ";"],
+            )
+        )
+        self.assertEqual(len(commented_index), 1, commented_index)
+        self.assertIn("`CREATE INDEX`", commented_index[0])
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff("db/0014_idx.sql", ["CREATE INDEX CONCURRENTLY idx ON t (id);"])
+            ),
+            [],
+        )
+
+        # CR #11: a `op.execute(...)` argument split across several ADDED lines is still one call.
+        split_call = sql_diff("migrations/add.py", ["op.execute(", '    "DROP TABLE t"', ")"])
+        split_risks = fetch_pr_context.scan_deterministic_risks(split_call)
+        self.assertEqual(len(split_risks), 1, split_risks)
+        self.assertIn("`DROP TABLE`", split_risks[0])
+        # Huggy Inline #15: the identical call in unchanged CONTEXT is not a new risk, even though the
+        # hunk does add a line (`+import os`).
+        untouched_context = (
+            "diff --git a/migrations/add.py b/migrations/add.py\n"
+            "+++ b/migrations/add.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            "+import os\n"
+            " def upgrade():\n"
+            '     op.execute("""\n'
+            " DROP TABLE old_users;\n"
+            ' """)\n'
+        )
+        self.assertEqual(fetch_pr_context.scan_deterministic_risks(untouched_context), [])
+
+    def test_v125_hunk_header_in_string_and_lock_control_symbols(self):
+        """CR #12 + Huggy Nit #2: `+++ ` inside a hunk is content, and `synchronized`/`lock` are not symbols."""
+        # CR #12: the added `+++ example` continuation inside the multiline string parses as a file header
+        # only when hunk state is ignored. That dropped `src/settings.py` from the bundle entirely.
+        diff = (
+            "diff --git a/src/settings.py b/src/settings.py\n"
+            "--- a/src/settings.py\n"
+            "+++ b/src/settings.py\n"
+            "@@ -1,2 +1,5 @@\n"
+            "-def kept(a):\n"
+            "+def kept(a, b):\n"
+            '+NOTE = """\n'
+            "+++ example\n"
+            '+"""\n'
+        )
+        bundles = fetch_pr_context.parse_annotated_files(diff)
+        self.assertEqual([bundle["path"] for bundle in bundles], ["src/settings.py"])
+        self.assertIn("+++ example", bundles[0]["annotated"])
+        self.assertEqual(bundles[0]["additions"], 4)
+        data = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "title": "Harden settings",
+                        "author": {"login": "dev"},
+                        "baseRefName": "main",
+                        "headRefName": "feat",
+                        "body": "",
+                        "closingIssuesReferences": {"nodes": []},
+                        "comments": {"nodes": []},
+                        "commits": {"nodes": []},
+                        "reviewThreads": {"nodes": []},
+                    }
+                }
+            }
+        }
+        scoped = fetch_pr_context.format_pr_context(data, diff_text=diff, bundle_files=bundles)
+        self.assertIn("`src/settings.py`: public signature `kept` was changed parameters", scoped)
+        # Unscoped control: the same signal is reported without a bundle, so the assertion above is about
+        # bundle membership rather than about the risk detector being unwired.
+        self.assertIn(
+            "`src/settings.py`: public signature `kept` was changed parameters",
+            fetch_pr_context.format_pr_context(data, diff_text=diff),
+        )
+
+        # Huggy Nit #2: `synchronized (lock) {` / `lock (syncRoot) {` are Java monitor statements, not
+        # method declarations, so neither is reported as a changed symbol.
+        java = (
+            "diff --git a/src/Pool.java b/src/Pool.java\n"
+            "+++ b/src/Pool.java\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+    synchronized (lock) {\n"
+            "+    lock (syncRoot) {\n"
+            "+    acquireLock(pool) {\n"
+        )
+        self.assertEqual(fetch_pr_context.extract_changed_symbols(java), [("acquireLock", "src/Pool.java")])
+        control_only = java.replace("+    acquireLock(pool) {\n", "").replace("@@ -0,0 +1,3 @@", "@@ -0,0 +1,2 @@")
+        self.assertEqual(fetch_pr_context.extract_changed_symbols(control_only), [])
+
+    def test_v125_static_hint_line_cap_survives_oversized_diagnostics(self):
+        """CR #13: twelve skipped oversized hints never consume a line slot, so the thirteenth lands."""
+        import tempfile
+        from unittest import mock
+
+        added = [f"LINE_{idx} = {idx}" for idx in range(1, 14)]
+        diff = (
+            "diff --git a/pkg/ok.py b/pkg/ok.py\n"
+            "+++ b/pkg/ok.py\n"
+            f"@@ -0,0 +1,{len(added)} @@\n" + "".join(f"+{line}\n" for line in added)
+        )
+
+        class _FakeProc:
+            def __init__(self, stdout: str = "", returncode: int = 0):
+                self.stdout = stdout
+                self.stderr = ""
+                self.returncode = returncode
+
+        oversized = {idx: f"OVER{idx} " + "z" * 2100 for idx in range(1, 13)}
+        small_msg = "S" * 40
+        stdout = "".join(f"pkg/ok.py:{idx}: {msg}\n" for idx, msg in oversized.items())
+        stdout += f"pkg/ok.py:13: {small_msg}\n"
+
+        def runner(cmd, **kwargs):
+            if cmd[:7] == ["sudo", "-n", "-u", "nobody", "--", "rm", "-rf"]:
+                return _FakeProc()
+            return _FakeProc(stdout=stdout)
+
+        with credential_free_env(), no_external_tools(), mock.patch.object(
+            run_review, "_unprivileged_user_available", return_value=True
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                worktree = pathlib.Path(tmp) / "wt"
+                (worktree / "pkg").mkdir(parents=True)
+                (worktree / "pkg" / "ok.py").write_text("\n".join(added) + "\n", encoding="utf-8")
+                hints = run_review.collect_diff_static_hints(
+                    diff,
+                    ["pkg/ok.py"],
+                    worktree_root=str(worktree),
+                    custom_lint_cmd="huggy-lint",
+                    runner=runner,
+                )
+        # Each of the twelve oversized diagnostics is skipped on its own (no truncation) and consumes
+        # neither the 12-line cap nor a line slot, so the short thirteenth is still published.
+        self.assertGreater(len(f"- `pkg/ok.py:1` {oversized[1]}"), run_review.STATIC_HINT_MAX_CHARS)
+        self.assertEqual(hints, f"- `pkg/ok.py:13` {small_msg}")
+        for idx in range(1, 13):
+            self.assertNotIn(f"pkg/ok.py:{idx}`", hints)
+            self.assertNotIn(oversized[idx], hints)
+        self.assertLessEqual(len(hints), run_review.STATIC_HINT_MAX_CHARS)
+        self.assertLessEqual(len(hints.splitlines()), run_review.STATIC_HINT_MAX_LINES)
+
+    def test_v125_action_stage_tracked_checkout_excludes_untracked_and_ignored(self):
+        """Round-5: `stage_tracked_checkout()` exports tracked `HEAD` only and leaves the worktree alone."""
+        import shutil
+        import subprocess
+        import tempfile
+        import textwrap
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        action_text = (repo_root / "action.yml").read_text(encoding="utf-8")
+        lines = action_text.splitlines()
+        blocks: list[list[str]] = []
+        for idx, line in enumerate(lines):
+            if line.strip() != "stage_tracked_checkout() {":
+                continue
+            block = [line]
+            for follow in lines[idx + 1 :]:
+                block.append(follow)
+                if follow.strip() == "}":
+                    break
+            blocks.append(block)
+        self.assertEqual(len(blocks), 2, "both hint steps must define stage_tracked_checkout")
+        self.assertEqual(blocks[0], blocks[1], "both hint steps must stage the workspace identically")
+        body = textwrap.dedent("\n".join(blocks[0]))
+        # The staged tree is a tracked-`HEAD` export: no `.git`, no untracked file, no ignored file, and
+        # `pipefail` in the step shell makes a failing `git archive` OR `tar` fail the staging.
+        self.assertIn('git archive --format=tar HEAD | tar -x -C "$lint_ws/src"', body)
+        self.assertNotIn("cp -a", body)
+        self.assertNotIn(".env", body)
+        self.assertNotIn("git status", body)
+        self.assertNotIn("git clean", body)
+
+        for tool in ("bash", "git", "tar"):
+            self.assertIsNotNone(shutil.which(tool), f"{tool} is required for this behavioural check")
+
+        script = "\n".join(
+            [
+                "set -euo pipefail",
+                'lint_ws=""',
+                body,
+                "stage_tracked_checkout",
+                'echo "WS=$lint_ws"',
+                'test -f "$lint_ws/src/src/app.py"',
+                'test ! -e "$lint_ws/src/.env"',
+                'test ! -e "$lint_ws/src/scratch.txt"',
+                'test ! -e "$lint_ws/src/.git"',
+                # The caller worktree is untouched: no checkout/clean ran, and neither local file moved.
+                "test -f .env",
+                "test -f scratch.txt",
+            ]
+        ) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree = pathlib.Path(tmp) / "wt"
+            (worktree / "src").mkdir(parents=True)
+            (worktree / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (worktree / ".gitignore").write_text(".env\n", encoding="utf-8")
+            (worktree / ".env").write_text("RUNNER_SECRET=leak-me\n", encoding="utf-8")
+            (worktree / "scratch.txt").write_text("only local\n", encoding="utf-8")
+            git = [
+                "git",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=huggy-test",
+                "-c",
+                "commit.gpgsign=false",
+            ]
+            for cmd in (
+                [*git, "init", "-q"],
+                [*git, "add", "src/app.py", ".gitignore"],
+                [*git, "commit", "-q", "-m", "init"],
+            ):
+                done = subprocess.run(cmd, cwd=worktree, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            proc = subprocess.run(["bash", "-c", script], cwd=worktree, capture_output=True, text=True)
+            staged = next(
+                (ln[3:] for ln in proc.stdout.splitlines() if ln.startswith("WS=")), ""
+            )
+            try:
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue(staged, proc.stdout + proc.stderr)
+                staged_root = pathlib.Path(staged)
+                # `stage_tracked_checkout` exports the tracked tree INTO `$lint_ws/src`, so the repo's own
+                # `src/` lands one level deeper.
+                container = staged_root / "src"
+                self.assertTrue((container / "src" / "app.py").is_file())
+                self.assertFalse((container / ".env").exists())
+                self.assertFalse((container / "scratch.txt").exists())
+                self.assertFalse((container / ".git").exists())
+                # A tracked `.gitignore` IS part of `HEAD`, so it is exported like any other tracked file.
+                self.assertTrue((container / ".gitignore").is_file())
+                self.assertEqual(sorted(p.name for p in container.iterdir()), [".gitignore", "src"])
+                leaked = sorted(
+                    str(p.relative_to(staged_root))
+                    for p in staged_root.rglob("*")
+                    if p.name in (".env", "scratch.txt") or p.name == ".git"
+                )
+                self.assertEqual(leaked, [])
+                # The caller's own worktree still carries both files, byte for byte.
+                self.assertEqual(
+                    (worktree / ".env").read_text(encoding="utf-8"), "RUNNER_SECRET=leak-me\n"
+                )
+                self.assertEqual(
+                    (worktree / "scratch.txt").read_text(encoding="utf-8"), "only local\n"
+                )
+                self.assertTrue((worktree / ".git").is_dir())
+                self.assertTrue((worktree / "src" / "app.py").is_file())
+            finally:
+                if staged:
+                    shutil.rmtree(staged, ignore_errors=True)
 
 
 if __name__ == "__main__":

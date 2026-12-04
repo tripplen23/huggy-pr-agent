@@ -305,7 +305,11 @@ runs:
               # The snapshot is `a-w`, so the copies come back read-only and later steps could not rewrite them.
               chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
             fi
-            rm -rf "$RUNNER_TEMP/pi-action-pristine"
+            # Guard `rm -rf` so `set -e` NEVER aborts this trap before `$lint_ws` is removed below.
+            rm -rf "$RUNNER_TEMP/pi-action-pristine" || {
+              echo "error: could not remove \$RUNNER_TEMP/pi-action-pristine" >&2
+              restore_failed=1
+            }
           fi
           # The `/tmp` staging copy is removed whether or not the script restoration above succeeded, so a
           # failed restore can never leave PR source behind on a persistent self-hosted runner.
@@ -318,44 +322,40 @@ runs:
           exit "$rc"
         }
         trap cleanup_hints EXIT
-        # Optional hint collection NEVER aborts the review: a full `/tmp`, a failing `mktemp`/`cp -a`, or a
-        # non-zero `--collect-hints` degrades to an empty hints file and the review runs hint-free.
+        # Tracked `HEAD` files are exported into a disposable `src/` child of a fresh `mktemp -d`. Unlike
+        # `cp -a .` this NEVER carries `.git` or untracked/ignored runner files (e.g. a persistent
+        # self-hosted runner's `.env`) into the lint workspace, and `pipefail` fails the staging when
+        # either `git archive` OR `tar` fails. The caller's `$GITHUB_WORKSPACE` is never touched at all.
+        stage_tracked_checkout() {
+          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || { lint_ws=""; return 1; }
+          mkdir -p "$lint_ws/src" || return 1
+          git archive --format=tar HEAD | tar -x -C "$lint_ws/src"
+        }
+        # Optional hint collection NEVER aborts the review: a full `/tmp`, a failing `mktemp`/
+        # `git archive`, or a non-zero `--collect-hints` degrades to an empty hints file and the review
+        # runs hint-free. Both branches run the collector inside the disposable export, so uncommitted or
+        # caller-prepared files in `$GITHUB_WORKSPACE` are preserved without any `git checkout -- .` /
+        # `git clean` step.
         if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
           sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
           nobody_grp=$(id -gn nobody 2>/dev/null || echo nogroup)
-          # Stage a throwaway worktree under `/tmp` with `.git` stripped and `o-rwx` (runner=rwX,
-          # nobody_grp=rX, other=none) so `nobody` can read it without exposing source to other local
-          # users; any staging or collector error falls back to empty hints without aborting review.
-          # The checkout is copied into a private `src/` child so the `0700` mode `mktemp` gave `$lint_ws`
-          # is never overwritten by `.`'s `0755` while the copy is still in progress.
-          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || lint_ws=""
-          if [ -z "$lint_ws" ] \
-            || ! mkdir -p "$lint_ws/src" \
-            || ! cp -a . "$lint_ws/src/" \
-            || ! rm -rf "$lint_ws/src/.git" \
+          # `o-rwx` plus an explicit `g-w` strip keeps `nobody` at strictly read+traverse (`r-x`/`r--`)
+          # even for a file that arrived as `0664`, so the world never gets a write bit.
+          if ! stage_tracked_checkout \
             || ! sudo -n chown "$(id -u):$nobody_grp" "$lint_ws" \
             || ! sudo -n chmod 0750 "$lint_ws" \
             || ! sudo -n chown -R "$(id -u):$nobody_grp" "$lint_ws/src" \
-            || ! sudo -n chmod -R u+rwX,g+rX,o-rwx "$lint_ws/src" \
+            || ! sudo -n chmod -R u+rwX,g+rX,g-w,o-rwx "$lint_ws/src" \
             || ! (cd "$lint_ws/src" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
           fi
         else
-          # Only the collector call is best-effort; restoring the worktree is NOT. A dirty checkout the
-          # caller prepared before this step (applied patches, generated files) is preserved: it is only
-          # restored when hint collection itself changed it. Anything a lint tool leaves behind otherwise
-          # fails the step instead of leaking into the review/fix steps.
-          dirty_before=$(git status --porcelain 2>/dev/null || true)
-          python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints || {
+          if ! stage_tracked_checkout \
+            || ! chmod 0700 "$lint_ws" \
+            || ! (cd "$lint_ws/src" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
-          }
-          if [ "$(git status --porcelain 2>/dev/null || true)" != "$dirty_before" ]; then
-            git checkout -- . && git clean -ffd -q || {
-              echo "error: could not restore the PR worktree after static hint collection" >&2
-              restore_failed=1
-            }
           fi
         fi
 
@@ -641,7 +641,11 @@ runs:
                 || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from pi-action-pristine" >&2; restore_failed=1; }
               chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
             fi
-            rm -rf "$RUNNER_TEMP/pi-action-pristine"
+            # Guard `rm -rf` so `set -e` NEVER aborts this trap before `$lint_ws` is removed below.
+            rm -rf "$RUNNER_TEMP/pi-action-pristine" || {
+              echo "error: could not remove \$RUNNER_TEMP/pi-action-pristine" >&2
+              restore_failed=1
+            }
           fi
           # The `/tmp` staging copy is removed whether or not the script restoration above succeeded.
           if [ -n "$lint_ws" ]; then
@@ -653,37 +657,35 @@ runs:
           exit "$rc"
         }
         trap cleanup_hints EXIT
+        # Same disposable tracked-`HEAD` export as the `pull_request` flow: `git archive` never carries
+        # `.git` or untracked/ignored runner files, and `pipefail` fails the staging when `git archive`
+        # OR `tar` fails. `$GITHUB_WORKSPACE` is left completely untouched.
+        stage_tracked_checkout() {
+          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || { lint_ws=""; return 1; }
+          mkdir -p "$lint_ws/src" || return 1
+          git archive --format=tar HEAD | tar -x -C "$lint_ws/src"
+        }
         if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
           sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
           nobody_grp=$(id -gn nobody 2>/dev/null || echo nogroup)
-          # Same private-child staging as the `pull_request` flow: the checkout is copied into `$lint_ws/src`
-          # so `.`'s `0755` never replaces the `0700` mode `mktemp` gave `$lint_ws` during the copy window.
-          lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || lint_ws=""
-          if [ -z "$lint_ws" ] \
-            || ! mkdir -p "$lint_ws/src" \
-            || ! cp -a . "$lint_ws/src/" \
-            || ! rm -rf "$lint_ws/src/.git" \
+          # `o-rwx` plus an explicit `g-w` strip keeps `nobody` at strictly read+traverse (`r-x`/`r--`).
+          if ! stage_tracked_checkout \
             || ! sudo -n chown "$(id -u):$nobody_grp" "$lint_ws" \
             || ! sudo -n chmod 0750 "$lint_ws" \
             || ! sudo -n chown -R "$(id -u):$nobody_grp" "$lint_ws/src" \
-            || ! sudo -n chmod -R u+rwX,g+rX,o-rwx "$lint_ws/src" \
+            || ! sudo -n chmod -R u+rwX,g+rX,g-w,o-rwx "$lint_ws/src" \
             || ! (cd "$lint_ws/src" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
           fi
         else
-          # Only the collector call is best-effort; restoring the worktree is NOT. Worktree state the caller
-          # prepared before this step is preserved unless hint collection itself changed it.
-          dirty_before=$(git status --porcelain 2>/dev/null || true)
-          python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints || {
+          # Runs inside the disposable export too, so worktree state the caller prepared beforehand is
+          # preserved by construction and no `git checkout -- .` / `git clean` is ever needed.
+          if ! stage_tracked_checkout \
+            || ! chmod 0700 "$lint_ws" \
+            || ! (cd "$lint_ws/src" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
-          }
-          if [ "$(git status --porcelain 2>/dev/null || true)" != "$dirty_before" ]; then
-            git checkout -- . && git clean -ffd -q || {
-              echo "error: could not restore the PR worktree after static hint collection" >&2
-              restore_failed=1
-            }
           fi
         fi
 
