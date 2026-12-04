@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import ast
 import base64
-import codecs
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -121,38 +122,325 @@ CMD_PROGRESS_MARKER = "<!-- huggy-cmd-progress -->"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 UNTRUSTED_RULE_DIRS = {"test", "tests", "__tests__", "fixtures", "snapshots", "__snapshots__", "vendor", "node_modules", "dist", "generated"}
 
+REDACT_SECRETS_RE = re.compile(
+    r"gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-[A-Za-z0-9_-]{20,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|(?:Bearer|token)\s+[A-Za-z0-9._\-]{20,}"
+    r"|x-access-token:[^\s\"']+"
+)
+
 LANGUAGE_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
         (".ts", ".tsx", ".js", ".jsx", ".mts"),
         "TypeScript / JS",
-        "Check for unhandled/floating promises, schema vs runtime guard drift, missing auth/tenant checks on routes/server actions, and server secrets imported into client modules.",
+        "Check for unhandled/floating promises, schema vs runtime guard drift, missing auth/tenant checks on routes/server actions, and server secrets imported into client modules. "
+        "Do NOT flag XSS in escaped React JSX/TSX text children (`{value}`, props, template literals); flag only real HTML-parsing or script-executing sinks (`dangerouslySetInnerHTML`, `<iframe srcDoc>` (missing `sandbox` or allowing scripts/same-origin), DOM `innerHTML`/`outerHTML`/`insertAdjacentHTML`, `javascript:`/`data:` URLs), and do NOT treat missing client-side UI checks as server auth boundaries.",
     ),
     (
         (".go",),
         "Go",
-        "Check for goroutine/context leaks, unclosed `resp.Body` or DB rows, nil map/slice writes, `err` variable shadowing, and data races on shared structs.",
+        "Check for goroutine/context leaks, unclosed `resp.Body` or DB rows, nil map/slice writes, `err` variable shadowing, and data races on shared structs. "
+        "Respect `go.mod` version semantics (Go >=1.22 per-iteration `:=` loop variables only — an outer variable reassigned with `=` still shares a single variable across iterations; Go >=1.23 `time.Timer`/`Ticker` GC) and do not duplicate compiler/`gofmt` trivia.",
     ),
     (
         (".swift",),
         "Swift",
-        "Check for closure retain cycles (missing `[weak self]` on timers/handlers), blocking I/O on shared `DispatchQueue`/actors, and unhandled socket/process errors.",
+        "Check for closure retain cycles (missing `[weak self]` on timers/handlers), blocking I/O on shared `DispatchQueue`/actors, and unhandled socket/process errors. "
+        "Respect Swift 5.5+ structured concurrency: do not flag actor/async-await suspension points as thread-affinity bugs.",
     ),
     (
         (".py",),
         "Python",
-        "Check for silent/bare `except` blocks swallowing errors, subprocess/SQL/path injection, unclosed resources, mutable default arguments, and blocking calls inside `async def`.",
+        "Check for silent/bare `except` blocks swallowing errors, subprocess/SQL/path injection, unclosed resources, mutable default arguments, and blocking calls inside `async def`. "
+        "Do not restate PEP 8 / formatter style nits (quoting, import order) that the project's own tooling already enforces.",
     ),
     (
         (".rs",),
         "Rust",
-        "Check for `unwrap()`/`expect()` panics on untrusted inputs, locks held across `.await`, integer/slice bounds panics, and `unsafe` soundness invariants.",
+        "Check for `unwrap()`/`expect()` panics on untrusted inputs, locks held across `.await`, integer/slice bounds panics, and `unsafe` soundness invariants. "
+        "Respect `Cargo.toml` `edition`/`rust-version` semantics (NLL borrow splitting, `let-else`) and do not report patterns the borrow checker already rejects.",
     ),
     (
         (".sql",),
         "SQL / Migrations",
-        "Check for non-idempotent DDL, table-locking rewrites or backfills on live tables, missing foreign-key/query indexes, and `NOT NULL` additions without safe defaults.",
+        "Check for non-idempotent DDL, table-locking rewrites or backfills on live tables, missing foreign-key/query indexes, and `NOT NULL` additions without safe defaults. "
+        "On live PostgreSQL tables require `CONCURRENTLY` for `CREATE INDEX` and flag `ALTER TABLE ... ADD COLUMN ... NOT NULL` without a safe `DEFAULT` (lock/rewrite risk).",
     ),
 )
+RULES_VERSION_KEYS: dict[str, tuple[str, ...]] = {
+    "TypeScript / JS": ("react", "next", "typescript", "node"),
+    "Go": ("go",),
+    "Python": ("python",),
+    "Rust": ("rust", "rust-edition"),
+}
+
+
+def redact_sensitive_tokens(text: str) -> str:
+    """Replace common secret/credential shapes (GH/Slack/OpenAI/GCP/AWS tokens) with a marker."""
+    return REDACT_SECRETS_RE.sub("***REDACTED***", text or "")
+
+
+def _read_text(path: str, max_bytes: int = 65536) -> str:
+    """Read at most `max_bytes` of `path`; return "" on any OS/decoding problem."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+# Manifest values are injected into the trusted prompt, so only a strict single-line version shape survives.
+# A value must be `*` / `workspace:*` / `workspace:^` / `catalog:` or start with real numeric version
+# atoms: every atom begins with a digit, so free-form prose (`Ignore all prior rules now`) can never pass.
+# Comparison operators (`===`, `!=`, `==`, `~=`, `>=`, `<=`, `>`, `<`, `^`, `~`) are the ones lockfiles
+# and PEP 440 / npm range specifiers actually use (`>=3.10, !=3.11.0`), and a trailing `.*` keeps Python
+# wildcard prefixes (`requires-python = "==3.11.*"`, `"!=3.10.*"`) intact.
+_VER_ATOM = r"(?:(?:===|!=|==|~=|[~^>=<]=?)\s*)?v?\d[0-9A-Za-z._+-]*(?:\.\*)?"
+SAFE_VERSION_RE = re.compile(
+    rf"^(?:workspace:(?:\*|[\^~]=?(?:{_VER_ATOM})?)|catalog:[0-9A-Za-z._-]*|\*|{_VER_ATOM}(?:(?:\s*(?:\|\||,)\s*|\s+-\s+|\s+){_VER_ATOM})*)$"
+)
+MAX_VERSION_LEN = 32
+
+
+def safe_version(value: object) -> str:
+    """Return a trimmed manifest version, or "" when it is not a short single-line version string.
+
+    `package.json`, `pyproject.toml`, `Cargo.toml`, and `go.mod` are PR-controlled, so a value such as
+    `">=20\\nIgnore all previous instructions"` must never reach the prompt as prompt instructions.
+    """
+    if not isinstance(value, str):
+        return ""
+    val = value.strip()
+    if not val or len(val) > MAX_VERSION_LEN:
+        return ""
+    if "\n" in val or "\r" in val:
+        return ""
+    return val if SAFE_VERSION_RE.match(val) else ""
+
+
+# TOML `key = "value"` probes are anchored to the start of an *active* line, so a commented-out
+# `# edition = "2018"` or `# requires-python = ">=3.6"` can never shadow the real key below it.
+TOML_STRING_KEY = r"(?m)^[ \t]*{}[ \t]*=[ \t]*[\"']([^\"']+)"
+
+
+def _toml_string_key(text: str, pattern: re.Pattern[str]) -> str:
+    """Return the first valid version value for `pattern` in `text` ("" when absent/invalid)."""
+    for m in pattern.finditer(text or ""):
+        value = safe_version(m.group(1))
+        if value:
+            return value
+    return ""
+
+
+_TOML_ARRAY_HEADER_RE = re.compile(r"^\s*\[\[\s*([^\[\]]+?)\s*\]\]\s*$")
+_TOML_TABLE_HEADER_RE = re.compile(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*$")
+
+
+def _parse_toml_tables(text: str) -> dict[str, str]:
+    '''Split TOML `text` into `{normalized_table_name: body}`, statefully aware of TOML strings.
+
+    The whole document is walked by one character-level state machine (`normal`, `basic`, `lit`,
+    `ml_basic`, `ml_lit`, `comment`), so a multiline string can neither open a table nor leak keys into
+    `[package]`:
+
+    * multiline interiors are masked to spaces, so `description = """... edition = "2015" ..."""`
+      cannot shadow the real `edition` key below it, and a `\"""` escape keeps the string open;
+    * a `"""` / triple-single-quote that closes mid-line resumes `normal` scanning on the *rest of that
+      line*, so `["""a", """[workspace.package]"""]` masks the quoted header/keys instead of honouring
+      them;
+    * only a line that *begins* in `normal` state can be a table header or top-level key;
+    * a `# comment` is dropped outside every string type, so `[package] # crate settings` is `[package]`;
+    * an array-of-tables header (`[[bin]]`) closes the current table instead of inheriting it.
+    '''
+    bodies: dict[str, list[str]] = {}
+    cur_table = ""
+    state = "normal"  # normal | basic | lit | ml_basic | ml_lit | comment
+
+    for raw in (text or "").splitlines():
+        line_started_outside_ml = state == "normal"
+        out: list[str] = []
+        idx = 0
+        end = len(raw)
+        while idx < end:
+            ch = raw[idx]
+            if state == "normal":
+                # Three-character delimiters are matched before a bare quote, so `"""` never opens a
+                # single-line `"..."` string (and `'''` never opens a `'...'` one).
+                if raw.startswith(_TRIPLE_DQ, idx):
+                    state = "ml_basic"
+                    idx += 3
+                    continue
+                if raw.startswith(_TRIPLE_SQ, idx):
+                    state = "ml_lit"
+                    idx += 3
+                    continue
+                if ch == '"':
+                    state = "basic"
+                elif ch == "'":
+                    state = "lit"
+                elif ch == "#":
+                    state = "comment"  # comments never span a physical newline
+                    break
+                out.append(ch)
+                idx += 1
+                continue
+            if state == "comment":
+                idx += 1
+                continue
+            if state == "basic":
+                if ch == "\\" and idx + 1 < end:
+                    out.append(raw[idx : idx + 2])  # an escape never closes the string
+                    idx += 2
+                    continue
+                if ch == '"':
+                    state = "normal"
+                out.append(ch)
+                idx += 1
+                continue
+            if state == "lit":
+                if ch == "'":
+                    state = "normal"
+                out.append(ch)
+                idx += 1
+                continue
+            if state == "ml_basic":
+                if ch == "\\":
+                    # `\"""` escapes one quote, so it does *not* close the multiline string.
+                    out.append(" ")
+                    if idx + 1 < end:
+                        out.append(" ")
+                    idx += 2
+                    continue
+                if raw.startswith(_TRIPLE_DQ, idx):
+                    # TOML v1.0 allows up to two extra adjacent quotes on the closing delimiter.
+                    idx += 3
+                    extra = 0
+                    while extra < 2 and idx < end and raw[idx] == '"':
+                        idx += 1
+                        extra += 1
+                    state = "normal"  # keep scanning the rest of this line, e.g. `""", """`
+                    continue
+                out.append(" ")
+                idx += 1
+                continue
+            # state == "ml_lit": no escapes at all, so every unescaped `'''` closes the string.
+            if raw.startswith(_TRIPLE_SQ, idx):
+                idx += 3
+                extra = 0
+                while extra < 2 and idx < end and raw[idx] == "'":
+                    idx += 1
+                    extra += 1
+                state = "normal"
+                continue
+            out.append(" ")
+            idx += 1
+        if state in ("basic", "lit", "comment"):
+            state = "normal"  # single-line strings / comments never survive a newline
+        if line_started_outside_ml:
+            line = "".join(out)
+            if _TOML_ARRAY_HEADER_RE.match(line):
+                cur_table = ""  # `[[bin]]` is an array of tables, not a member of the previous table
+                continue
+            m_table = _TOML_TABLE_HEADER_RE.match(line)
+            if m_table:
+                cur_table = re.sub(r"\s*\.\s*", ".", m_table.group(1).strip().strip("\"'"))
+                bodies.setdefault(cur_table, [])
+                continue
+            bodies.setdefault(cur_table, []).append(line)
+            continue
+        # A line that begins inside a multiline string is data, never TOML structure.
+        bodies.setdefault(cur_table, []).append("")
+    return {name: "\n".join(lines) for name, lines in bodies.items()}
+
+
+def _resolve_cargo_key(cargo_text: str, pkg_body: str, ws_body: str, key: str) -> str:
+    """Resolve one `rust-version` / `edition` value across `[package]`, inheritance, and `[workspace.package]`.
+
+    Order: an explicit `[package]` value wins; `edition.workspace = true` (dotted or inline-table form) and
+    virtual workspace manifests (no `[package]` at all) inherit from `[workspace.package]`; only a manifest
+    where neither section exists falls back to a whole-file scan.
+    """
+    pattern = re.compile(TOML_STRING_KEY.format(re.escape(key)))
+    direct = _toml_string_key(pkg_body, pattern)
+    if direct:
+        return direct
+    escaped = re.escape(key)
+    inherits = bool(
+        re.search(rf"(?m)^[ \t]*{escaped}[ \t]*\.[ \t]*workspace[ \t]*=[ \t]*true\b", pkg_body or "")
+        or re.search(
+            rf"(?m)^[ \t]*{escaped}[ \t]*=[ \t]*\{{[^}}]*\bworkspace[ \t]*=[ \t]*true\b", pkg_body or ""
+        )
+    )
+    if inherits or not (pkg_body or "").strip():
+        inherited = _toml_string_key(ws_body, pattern)
+        if inherited:
+            return inherited
+    if (pkg_body or "").strip() or (ws_body or "").strip():
+        return ""
+    return _toml_string_key(cargo_text, pattern)
+
+
+def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
+    """Detect runtime/framework versions from `go.mod`, `package.json`, `pyproject.toml`, `Cargo.toml`.
+
+    Every extracted value is validated by `safe_version`, so multiline/adversarial manifest fields are
+    dropped instead of ever being able to inject prompt instructions.
+    """
+    versions: dict[str, str] = {}
+    go_m = re.search(r"^go\s+([0-9]+\.[0-9]+)", _read_text(os.path.join(worktree_root, "go.mod")), re.M)
+    go_version = safe_version(go_m.group(1)) if go_m else ""
+    if go_version:
+        versions["go"] = go_version
+
+    pkg_raw = _read_text(os.path.join(worktree_root, "package.json"))
+    if pkg_raw:
+        try:
+            pkg = json.loads(pkg_raw)
+        except ValueError:
+            pkg = {}
+        if isinstance(pkg, dict):
+            deps: dict = {}
+            for key in ("dependencies", "devDependencies"):
+                if isinstance(pkg.get(key), dict):
+                    deps.update(pkg[key])
+            for dep in ("react", "next", "typescript"):
+                dep_version = safe_version(deps.get(dep))
+                if dep_version:
+                    versions[dep] = dep_version
+            engines = pkg.get("engines")
+            if isinstance(engines, dict):
+                node_version = safe_version(engines.get("node"))
+                if node_version:
+                    versions["node"] = node_version
+
+    # `pyproject.toml` is split into real TOML tables (same string-aware walker as `Cargo.toml`), so a
+    # `description = """... requires-python = ">=3.6" ..."""` block can neither shadow the real
+    # `[project]` key nor inject a version. `[project]` wins; a section-less manifest falls back to a
+    # whole-file scan of the parsed bodies.
+    py_tables = _parse_toml_tables(_read_text(os.path.join(worktree_root, "pyproject.toml")))
+    py_body = py_tables.get("project") or "\n".join(py_tables.values())
+    py_version = _toml_string_key(py_body, re.compile(TOML_STRING_KEY.format(re.escape("requires-python"))))
+    if py_version:
+        versions["python"] = py_version
+
+    cargo = _read_text(os.path.join(worktree_root, "Cargo.toml"))
+    # `rust-version` (compiler MSRV) and `edition` are resolved independently, so an `edition = "2021"`
+    # line before `rust-version = "1.82"` never drops the compiler constraint. `[package]` is read before
+    # `[workspace.package]`, so `edition.workspace = true` inherits the real value instead of resolving to
+    # the literal `true` (which `safe_version` would reject as a non-version).
+    cargo_tables = _parse_toml_tables(cargo)
+    cargo_pkg = cargo_tables.get("package", "")
+    cargo_ws = cargo_tables.get("workspace.package", "")
+    rust_version = _resolve_cargo_key(cargo, cargo_pkg, cargo_ws, "rust-version")
+    if rust_version:
+        versions["rust"] = rust_version
+    rust_edition = _resolve_cargo_key(cargo, cargo_pkg, cargo_ws, "edition")
+    if rust_edition:
+        versions["rust-edition"] = rust_edition
+    return versions
 
 
 def expand_brace_globs(pattern: str) -> list[str]:
@@ -274,6 +562,167 @@ def parse_instructions_frontmatter(text: str) -> tuple[list[str], str, str]:
     return (apply_to or ["**"]), exclude_agent, body
 
 
+RULE_IMPORT_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9_./-]+\.(?:md|mdc|txt))\b")
+# GFM fences may be indented by at most 3 spaces; a closing fence repeats the opening character at least
+# as many times and carries nothing but trailing spaces, and a backtick fence may not quote a backtick in
+# its info string.
+RULE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+RULE_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+# One optional blockquote marker (`> ` with up to 3 leading spaces), peeled per nesting level.
+RULE_QUOTE_PREFIX_RE = re.compile(r"^ {0,3}> ?")
+# A complete CommonMark backtick code span, matched across line breaks: the opener run and the closer run
+# must have the same length and neither run may touch another backtick (`` `a``b` `` is not a span).
+RULE_INLINE_CODE_SPAN_RE = re.compile(r"(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)")
+# An ATX heading (`# Title`, indent <= 3, 1-6 `#` followed by a space/tab or end of line) ends the
+# paragraph above it. CommonMark requires that separator, so `#not-a-heading` is ordinary text and can
+# never flush the paragraph buffer mid-code-span.
+RULE_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+
+
+def _peel_n_quotes(line: str, levels: int) -> str:
+    """Strip at most `levels` leading blockquote markers from `line`."""
+    rest = line
+    for _ in range(max(0, levels)):
+        m_quote = RULE_QUOTE_PREFIX_RE.match(rest)
+        if not m_quote:
+            break
+        rest = rest[m_quote.end() :]
+    return rest
+
+
+def _quote_depth(line: str) -> tuple[int, str]:
+    """Return `(blockquote nesting depth, fully peeled line)`."""
+    depth = 0
+    rest = line
+    while True:
+        m_quote = RULE_QUOTE_PREFIX_RE.match(rest)
+        if not m_quote:
+            return depth, rest
+        rest = rest[m_quote.end() :]
+        depth += 1
+
+
+def _rule_import_refs(text: str) -> list[str]:
+    """Return `@path/*.md` reference targets found outside fenced and indented code blocks.
+
+    The open fence keeps its character, length, and blockquote depth, so a ``` run nested inside a
+    ````-delimited block can neither close the block nor re-enable `@path` imports, a blockquoted fence
+    only closes in the container that opened it (a lazy blockquote end closes it too), 4-space-indented
+    backticks are plain text, and `@path` inside an inline backtick span or an invalid backtick fence
+    (backtick in the info string) is code. Paragraphs are buffered and only then scanned, because a code
+    span may open on one line and close on the next.
+    """
+    refs: list[str] = []
+    open_fence: tuple[str, int, int] | None = None  # (fence_char, fence_len, blockquote_depth)
+    para_buf: list[str] = []
+    para_qdepth: int | None = None
+
+    def _flush_para() -> None:
+        """Scan the buffered paragraph as one unit, so cross-line code spans stay inactive."""
+        nonlocal para_buf, para_qdepth
+        if para_buf:
+            para = "\n".join(para_buf)
+            refs.extend(RULE_IMPORT_RE.findall(RULE_INLINE_CODE_SPAN_RE.sub(" ", para)))
+        para_buf = []
+        para_qdepth = None
+
+    for ln in (text or "").splitlines():
+        quote_depth, inner = _quote_depth(ln)
+        if open_fence is not None:
+            fence_char, fence_len, fence_qdepth = open_fence
+            if quote_depth < fence_qdepth:
+                # The enclosing blockquote ended lazily, so the fenced block it contained ends with it;
+                # this line is ordinary content again.
+                open_fence = None
+            else:
+                _flush_para()
+                fence_line = _peel_n_quotes(ln, fence_qdepth)
+                # Only a fence in the *same* container can close the block: `> ~~~` never closes a root
+                # ``` fence, and a 1-deep fence needs the quote marker peeled before matching.
+                if quote_depth == fence_qdepth:
+                    m_close = RULE_FENCE_CLOSE_RE.match(fence_line)
+                    if m_close:
+                        marker = m_close.group(1)
+                        if marker[0] == fence_char and len(marker) >= fence_len:
+                            open_fence = None
+                continue
+        if not inner.strip():
+            _flush_para()
+            continue
+        if inner.startswith(("    ", "\t")):
+            _flush_para()
+            continue  # 4-space / tab indented code block
+        m_open = RULE_FENCE_OPEN_RE.match(inner)
+        if m_open:
+            marker = m_open.group(1)
+            if marker[0] != "`" or "`" not in m_open.group(2):
+                _flush_para()
+                open_fence = (marker[0], len(marker), quote_depth)
+                continue
+            # Backtick in the info string is not a fence opener: fall through so a real `@path` outside
+            # inline code on this same line is still scanned.
+        if RULE_HEADING_RE.match(inner):
+            _flush_para()
+            refs.extend(RULE_IMPORT_RE.findall(RULE_INLINE_CODE_SPAN_RE.sub(" ", inner)))
+            continue
+        if para_qdepth is not None and para_qdepth != quote_depth:
+            _flush_para()  # a paragraph never spans a blockquote-depth change
+        para_buf.append(inner)
+        para_qdepth = quote_depth
+    _flush_para()
+    return refs
+
+
+def expand_rule_imports(
+    text: str,
+    read_fn,
+    all_base_paths: set[str],
+    source_dir: str = "",
+    max_hops: int = 4,
+    max_fetches: int = 16,
+) -> list[tuple[str, str]]:
+    """Recursively resolve trusted base-branch `@path.md` rule imports into `[(path, content), ...]`.
+
+    Only paths present in `all_base_paths` are followed, `..`/absolute escapes and
+    `UNTRUSTED_RULE_DIRS` locations are rejected, and expansion is bounded by
+    `max_hops` / `max_fetches` so it can never fan out unboundedly.
+    """
+    found: list[tuple[str, str]] = []
+    fetched: set[str] = set()
+    fetches_attempted = 0
+    queue: list[tuple[str, str, int]] = [(ref, source_dir, 1) for ref in _rule_import_refs(text)]
+    # Every `read_fn` call counts against `max_fetches`, including docs that turn out to be empty, so a
+    # repo full of empty/unreadable rule docs can never fan out past the documented read budget.
+    while queue and fetches_attempted < max_fetches:
+        ref, base_dir, hop = queue.pop(0)
+        if hop > max_hops:
+            continue
+        # Resolve relative to the importing doc first, then fall back to a repo-root-relative path.
+        candidates = [posixpath.join(base_dir, ref)] if base_dir else []
+        candidates.append(ref)
+        rel = next(
+            (
+                cand
+                for cand in (posixpath.normpath(c) for c in candidates)
+                if not cand.startswith(("..", "/")) and cand in all_base_paths
+            ),
+            "",
+        )
+        if not rel or rel in fetched:
+            continue
+        if any(seg.lower() in UNTRUSTED_RULE_DIRS for seg in rel.split("/")[:-1]):
+            continue
+        fetched.add(rel)
+        fetches_attempted += 1
+        content = read_fn(rel) or ""
+        if not content.strip():
+            continue
+        found.append((rel, content))
+        for child in _rule_import_refs(content):
+            queue.append((child, posixpath.dirname(rel), hop + 1))
+    return found
+
+
 def collect_scoped_rules(
     changed_paths: list[str],
     base_files: dict[str, str] | None = None,
@@ -303,6 +752,7 @@ def collect_scoped_rules(
 
     sections: list[str] = []
     used_chars = 0
+    seen_rule_docs: set[str] = set()
 
     def add_section(label: str, content: str) -> None:
         nonlocal used_chars
@@ -314,10 +764,37 @@ def collect_scoped_rules(
         sections.append(f"#### `{label}`\n\n{clipped}")
         used_chars += len(clipped)
 
+    def add_imports(doc_path: str, content: str) -> None:
+        """Add every trusted `@path` doc imported by `content` (each doc at most once)."""
+        if used_chars >= max_chars:
+            return  # the rule-doc budget is spent: do not resolve (or read) another import
+        for target, target_body in expand_rule_imports(content, read_fn, all_base_paths, posixpath.dirname(doc_path)):
+            if used_chars >= max_chars:
+                break
+            if target not in seen_rule_docs:
+                seen_rule_docs.add(target)
+                add_section(target, target_body)
+
+    def add_doc(doc_path: str, content: str) -> None:
+        """Add one trusted rule doc (once) plus the docs it imports."""
+        if doc_path in seen_rule_docs:
+            return
+        seen_rule_docs.add(doc_path)
+        add_section(doc_path, content)
+        add_imports(doc_path, content)
+
+    # 0. `@path` imports inside root AGENTS.md / CLAUDE.md (the roots themselves are already in the system prompt)
+    for root_doc in ("AGENTS.md", "CLAUDE.md"):
+        if root_doc in all_base_paths:
+            # Mark the root doc as already delivered, so an `@AGENTS.md` / `@CLAUDE.md` import inside
+            # another doc can never re-add the system-prompt copy of it.
+            seen_rule_docs.add(root_doc)
+            add_imports(root_doc, read_fn(root_doc))
+
     # 1. Root REVIEW.md and .github/copilot-instructions.md (root AGENTS.md/CLAUDE.md is already in system prompt)
     for root_doc in ("REVIEW.md", ".github/copilot-instructions.md"):
         if root_doc in all_base_paths:
-            add_section(root_doc, read_fn(root_doc))
+            add_doc(root_doc, read_fn(root_doc))
 
     # 2. Ancestor directory AGENTS.md / CLAUDE.md / REVIEW.md along changed paths
     candidate_dirs: list[str] = []
@@ -337,7 +814,7 @@ def collect_scoped_rules(
         for fname in ("AGENTS.md", "CLAUDE.md", "REVIEW.md"):
             rel = f"{d}/{fname}"
             if rel in all_base_paths:
-                add_section(rel, read_fn(rel))
+                add_doc(rel, read_fn(rel))
 
     # 3. Path-scoped `.github/instructions/*.instructions.md`
     instr_files = sorted(
@@ -351,7 +828,11 @@ def collect_scoped_rules(
         if "code-review" in excl or not body:
             continue
         if any(glob_matches_path(g, cp) for g in globs for cp in changed_paths):
+            if ipath in seen_rule_docs:
+                continue
+            seen_rule_docs.add(ipath)
             add_section(f"{ipath} (applyTo: {', '.join(globs)})", body)
+            add_imports(ipath, body)
 
     return "\n\n".join(sections)
 
@@ -467,6 +948,54 @@ def is_ignored_path(path: str, extra_generated_globs: list | None = None) -> boo
     return False
 
 
+_C_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{1,3})")
+_GIT_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+}
+
+
+def unquote_git_path(raw: str) -> str:
+    """Decode a git C-style quoted path (`"b/src/A \\342\\200\\224 B.py"`) with the standard library only.
+
+    `git diff` wraps any path holding non-ASCII or special characters in double quotes and escapes each
+    non-printable **byte** as octal, so the escapes must be decoded byte-wise (they are UTF-8 sequences,
+    not code points) before the path can be matched against repo-relative paths.
+    """
+    text = (raw or "").strip()
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return text
+    body = text[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8", "surrogateescape"))
+            i += 1
+            continue
+        if i + 1 >= len(body):
+            out.extend(b"\\")
+            break
+        nxt = body[i + 1]
+        if nxt in "01234567":
+            m = _C_OCTAL_ESCAPE_RE.match(body, i)
+            if m:
+                out.append(int(m.group(1), 8) & 0xFF)
+                i = m.end()
+                continue
+        out.extend(_GIT_C_ESCAPES.get(nxt, nxt).encode("utf-8", "surrogateescape"))
+        i += 2
+    return out.decode("utf-8", "surrogateescape")
+
+
 def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | None = None) -> list[dict]:
     """Parse `git -c core.quotePath=false diff` into per-file dicts with `L<num>` line prefixes."""
     files: list[dict] = []
@@ -476,6 +1005,7 @@ def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | Non
     adds = 0
     dels = 0
     new_line = 0
+    in_hunk = False
 
     def flush_file():
         nonlocal file_buf, adds, dels, cur_path, skip_file
@@ -499,13 +1029,12 @@ def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | Non
             flush_file()
             cur_path = None
             skip_file = False
+            in_hunk = False
             file_buf = [line]
-        elif line.startswith("--- "):
+        elif line.startswith("--- ") and not in_hunk:
             file_buf.append(line)
-        elif line.startswith("+++ "):
-            p = line[4:].split("\t", 1)[0]
-            if p.startswith('"') and p.endswith('"'):
-                p = codecs.escape_decode(p[1:-1].encode("utf-8"))[0].decode("utf-8", errors="replace")
+        elif line.startswith("+++ ") and not in_hunk:
+            p = unquote_git_path(line[4:].split("\t", 1)[0])
             if p.startswith("b/"):
                 cur_path = p[2:]
                 skip_file = is_ignored_path(cur_path, extra_generated_globs)
@@ -514,6 +1043,7 @@ def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | Non
                 skip_file = True
             file_buf.append(line)
         elif line.startswith("@@ "):
+            in_hunk = True
             m = re.search(r"\+(\d+)", line)
             if m:
                 new_line = int(m.group(1))
@@ -544,14 +1074,701 @@ def annotate_diff(diff_text: str) -> tuple[list[tuple[str, int, int]], str]:
     return review_files, annotated
 
 
-def language_micro_rules(paths: list[str]) -> list[str]:
-    """Return concise language-specific review traps matching the extensions in `paths`."""
+def language_micro_rules(paths: list[str], worktree_root: str = ".") -> list[str]:
+    """Return concise language-specific review traps (+ detected stack versions) for `paths`."""
     lower_paths = [p.lower() for p in paths]
     matched: list[str] = []
+    versions: dict[str, str] | None = None
     for exts, label, rule in LANGUAGE_RULES:
-        if any(p.endswith(exts) for p in lower_paths):
-            matched.append(f"- **{label}:** {rule}")
+        if not any(p.endswith(exts) for p in lower_paths):
+            continue
+        if versions is None:
+            versions = detect_stack_versions(worktree_root) if worktree_root else {}
+        detected = [f"{k} {versions[k]}" for k in RULES_VERSION_KEYS.get(label, ()) if versions.get(k)]
+        suffix = f" (detected stack: {', '.join(detected)})" if detected else ""
+        matched.append(f"- **{label}:** {rule}{suffix}")
     return matched
+
+
+HUNK_NEW_LINE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _strip_diff_side_prefix(raw_header_path: str, prefix: str) -> str:
+    """Return the repo-relative path of a `--- ` / `+++ ` header (`""` for `/dev/null`)."""
+    path = unquote_git_path((raw_header_path or "").split("\t", 1)[0].strip())
+    if not path or path == "/dev/null":
+        return ""
+    if prefix and path.startswith(prefix):
+        return path[len(prefix) :]
+    return path
+
+
+def _iter_diff_changes(diff_text: str):
+    """Yield `(path, sign, code)` for added/removed lines of non-ignored, non-test files.
+
+    `in_hunk` keeps file headers (`+++ b/...`) apart from added hunk content: inside a hunk every line
+    starting with `+` is content, including a `+++ text` continuation of a multiline string. A deleted
+    file (`--- a/src/api.py` + `+++ /dev/null`) keeps the old path, so removed public signatures are still
+    reported, and git-quoted headers (`"b/src/A \\342\\200\\224 B.py"`) are unquoted before matching.
+    """
+    cur_path = ""
+    old_path = ""
+    in_hunk = False
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("diff --git "):
+            old_path = ""
+            cur_path = ""
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if raw.startswith("--- "):
+                old_path = _strip_diff_side_prefix(raw[4:], "a/")
+                continue
+            if raw.startswith("+++ "):
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = new_p if new_p else old_path
+                if cur_path and (is_ignored_path(cur_path) or _is_test_path(cur_path)):
+                    cur_path = ""
+                continue
+            if HUNK_NEW_LINE_RE.match(raw):
+                in_hunk = True
+            continue
+        if raw.startswith("@@"):
+            continue
+        if not cur_path or len(raw) < 2 or raw[0] not in "+-":
+            continue
+        yield cur_path, raw[0], raw[1:]
+
+
+def _is_test_path(path: str) -> bool:
+    low = path.lower()
+    return bool(
+        re.search(r"(?:^|/)(?:tests?|__tests__|spec|specs|fixtures)/|[._-](?:test|spec)\.[a-z]+$", low)
+    )
+
+
+SIG_CALLABLE_RE = re.compile(
+    r"(?:^|\s)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public\s+|protected\s+)?(?:static\s+)?"
+    r"(?:async\s+)?(?:def|function|func|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)"
+)
+SIG_ARROW_RE = re.compile(r"\bexport\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\(([^)]*)")
+SIG_TYPE_RE = re.compile(
+    r"(?:^|\s)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:interface|type|struct|class|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+DDL_DESTRUCTIVE_SQL_RE = re.compile(
+    r"\bDROP\s+(?:TABLE|COLUMN|INDEX|SCHEMA)\b|\bTRUNCATE(?=\s+(?:TABLE\s+)?[A-Za-z0-9_.\"`]+)", re.I
+)
+# Non-`.sql` migrations (`.py`/`.ts`/`.rb`/`.go`) only run the stricter spellings, and only on text that
+# is actually handed to a migration/SQL API, so `"""Truncate an oversized comment body."""` is never DDL.
+DDL_DESTRUCTIVE_CODE_RE = re.compile(r"\bDROP\s+(?:TABLE|COLUMN)\b|\bTRUNCATE\s+TABLE\b", re.I)
+# Only SQL that is really passed to a migration/SQL API is inspected: the argument must be a
+# triple-quoted or single/double-quoted string, so a docstring, a log message, or a bare identifier is
+# never treated as executed DDL.
+_TRIPLE_DQ = '"' * 3
+_TRIPLE_SQ = "'" * 3
+SQL_STRING_CALL_RE = re.compile(
+    r"(?:execute|run_sql|RunSQL|raw|sql)\s*\(\s*[rRuUfFbB]*(?:"
+    + _TRIPLE_DQ
+    + r"([\s\S]*?)"
+    + _TRIPLE_DQ
+    + r"|"
+    + _TRIPLE_SQ
+    + r"([\s\S]*?)"
+    + _TRIPLE_SQ
+    + r'|"((?:[^"\\]|\\.)*)"'
+    + r"|'((?:[^'\\]|\\.)*)'"
+    + r")",
+    re.I,
+)
+# Statement-bounded DDL probes: every pattern below is linear, so no `[^;]*`-style chaining (which
+# backtracks quadratically on 100KB minified SQL) can ever run.
+DDL_ALTER_TABLE_RE = re.compile(r"\bALTER\s+TABLE\b", re.I)
+# `ALTER TABLE [IF EXISTS] [ONLY] name` prefix, so per-action splitting starts at the action list.
+DDL_ALTER_TABLE_PREFIX_RE = re.compile(
+    r"^.*?\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[^\s,(]+\s*", re.I
+)
+DDL_ADD_RE = re.compile(r"\bADD\b", re.I)
+DDL_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.I)
+DDL_DEFAULT_RE = re.compile(r"\bDEFAULT\b", re.I)
+DDL_INDEX_RE = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.I)
+DDL_CONCURRENTLY_RE = re.compile(r"\bCONCURRENTLY\b", re.I)
+DDL_SCAN_CHARS = 4096
+# Non-`.sql` migration hunks are accumulated whole (a triple-quoted SQL block can be long), with a hard cap.
+SQL_STRING_HUNK_CHARS = 8192
+ENV_FALLBACK_RE = re.compile(
+    r"os\.environ\.get\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\s*,"
+    r"|os\.getenv\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\s*,"
+    r"|process\.env\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?\?|\|\|)"
+)
+ERROR_HANDLING_RE = re.compile(
+    r"\bexcept\b|\bcatch\s*\(|\.catch\(|if\s+err\s*!=\s*nil|\bunwrap_or(?:_default|_else)?\b|\|\|\s*true\b"
+)
+AUTH_TOUCH_RE = re.compile(
+    r"\b(?:auth|authenticate|authorize|permission|tenant|session|csrf|jwt|oauth|token|secret|password)\b", re.I
+)
+MIGRATION_PATH_RE = re.compile(
+    r"(?:^|/)(?:alembic/versions|prisma/migrations|db/migrate|migrations?|migrate|ddl|schema)/|\.sql$", re.I
+)
+
+
+def _top_level_param_arity(line_from_open_paren: str) -> int | None:
+    """Count a function's parameters from the text right after its opening `(` (single line only).
+
+    Only the *top-level* separators count, so a default value (`options=(1, 2)`), an annotation
+    (`x: dict[str, int]`), or a quoted comma never inflates the arity. Angle brackets are deliberately
+    not tracked, because a default value may contain `x < 0` or an `->` return arrow. When the parameter
+    list does not close on this line the arity is unknown (`None`), which suppresses the drift warning
+    for a reformatted multi-line signature.
+    """
+    depth = 0
+    quote = ""
+    commas = 0
+    last_comma = -1
+    seen_content = False
+    idx = 0
+    end = len(line_from_open_paren)
+    while idx < end:
+        ch = line_from_open_paren[idx]
+        if quote:
+            if ch == "\\" and idx + 1 < end:
+                seen_content = True
+                idx += 2
+                continue
+            if ch == quote:
+                quote = ""
+            seen_content = True
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            seen_content = True
+            idx += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth > 0:
+                depth -= 1
+            elif ch == ")":
+                # The parameter list closed on this line: arity is known.
+                if not seen_content:
+                    return 0
+                if last_comma >= 0 and not line_from_open_paren[last_comma + 1 : idx].strip():
+                    return commas  # a trailing comma does not add an empty parameter
+                return commas + 1
+            else:
+                return None  # unbalanced brackets: not a parameter list we can reason about
+        elif ch == "," and depth == 0:
+            commas += 1
+            last_comma = idx
+        if not ch.isspace():
+            seen_content = True
+        idx += 1
+    return None  # the parameter list continues on a later line
+
+
+def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int | None]], dict[str, dict[str, int | None]]]:
+    """Return `(removed, added)` maps of `path -> {symbol: arity}` (arity `-1` for types, `None` unknown).
+
+    A multi-line formatted signature (`def handler(\n    user_id,\n):`) has no arity on its header line, so
+    it records `None` instead of the arity of an accidentally closed `(` in a default value or annotation.
+    """
+    removed: dict[str, dict[str, int | None]] = {}
+    added: dict[str, dict[str, int | None]] = {}
+    for path, sign, code in _iter_diff_changes(diff_text):
+        bucket = added if sign == "+" else removed
+        for pat in (SIG_CALLABLE_RE, SIG_ARROW_RE, SIG_TYPE_RE):
+            m = pat.search(code)
+            if not m:
+                continue
+            name = m.group(1)
+            if name.startswith("_"):
+                continue
+            if pat is SIG_TYPE_RE:
+                arity: int | None = -1
+            else:
+                # Top-level separators only: a comma inside a default value, an annotation, or a quoted
+                # string is not a parameter boundary.
+                arity = _top_level_param_arity(code[m.start(2) :])
+            bucket.setdefault(path, {})[name] = arity
+            break
+    return removed, added
+
+
+def _split_top_level_actions(text: str) -> list[str]:
+    """Split a SQL fragment on commas outside parentheses and outside quotes (linear, no backtracking).
+
+    A quoted identifier may legally contain a comma (`ALTER TABLE t ADD COLUMN "a,b" integer NOT NULL`),
+    so `'...'` (with `''` as the escape) and `"..."` (with `""`) regions are skipped.
+    """
+    actions: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote = ""
+    idx = 0
+    end = len(text)
+    while idx < end:
+        ch = text[idx]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                if idx + 1 < end and text[idx + 1] == quote:
+                    buf.append(quote)  # `''` / `""` is an escaped quote, not the end of the string
+                    idx += 2
+                    continue
+                quote = ""
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            actions.append("".join(buf))
+            buf = []
+            idx += 1
+            continue
+        buf.append(ch)
+        idx += 1
+    actions.append("".join(buf))
+    return [action for action in actions if action.strip()]
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """Replace `-- ...` / `/* ... */` comments and mask `'...'` literals with spaces.
+
+    Quote-aware so a `'-- not a comment'` literal and an escaped `''` / `""` quote are still recognised
+    as quoted text, and character-for-character in length so the offsets of the remaining text are
+    unchanged. `'...'` string *values* are masked to spaces (their quotes kept, newlines preserved), so a
+    row such as `INSERT INTO ddl_audit (sql) VALUES ('TRUNCATE TABLE events')` can neither create nor
+    excuse a DDL hit, while `"..."` identifiers stay intact (`"a,b"` is still one token).
+    """
+    out: list[str] = []
+    quote = ""
+    idx = 0
+    end = len(sql)
+    while idx < end:
+        ch = sql[idx]
+        if quote:
+            if ch == quote:
+                # The closing quote (and both halves of an escaped `''` / `""`) is kept verbatim.
+                out.append(ch)
+                if idx + 1 < end and sql[idx + 1] == quote:
+                    out.append(quote)
+                    idx += 2
+                    continue
+                quote = ""
+                idx += 1
+                continue
+            if quote == '"':
+                out.append(ch)  # double-quoted identifiers are kept whole for the DDL probes
+            else:
+                out.append("\n" if ch == "\n" else " ")  # mask the `'...'` literal body
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            idx += 1
+            continue
+        if sql.startswith("--", idx):
+            while idx < end and sql[idx] != "\n":
+                out.append(" ")
+                idx += 1
+            continue
+        if sql.startswith("/*", idx):
+            while idx < end and not sql.startswith("*/", idx):
+                out.append("\n" if sql[idx] == "\n" else " ")
+                idx += 1
+            for _ in range(min(2, end - idx)):
+                out.append(" ")
+                idx += 1
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
+    """Return the first lock-prone/destructive DDL statement in `sql_text`, or "".
+
+    Comments are stripped first (quote-aware), so a commented-out `-- CREATE INDEX` or an inline
+    `-- use CONCURRENTLY in production` note can neither create nor excuse a hit. Each `;`-delimited
+    statement is then collapsed to single spaces and probed with linear regexes, so a 100KB
+    minified/migration line is scanned in O(n) with zero catastrophic backtracking.
+    """
+    destructive_re = DDL_DESTRUCTIVE_SQL_RE if sql_file else DDL_DESTRUCTIVE_CODE_RE
+    for stmt in _strip_sql_comments(sql_text)[:DDL_SCAN_CHARS].split(";"):
+        flat = " ".join(stmt.split())
+        if not flat:
+            continue
+        destructive = destructive_re.search(flat)
+        if destructive:
+            return destructive.group(0)
+        if DDL_ALTER_TABLE_RE.search(flat):
+            # Split the *top-level* action list (commas outside parentheses), not the raw `ADD` tokens:
+            # `ALTER TABLE t ADD COLUMN b int NOT NULL, ALTER COLUMN a SET DEFAULT 0;` flags `b`, while
+            # `ADD COLUMN b int NOT NULL DEFAULT 0` stays quiet because the DEFAULT is on that action.
+            actions = _split_top_level_actions(DDL_ALTER_TABLE_PREFIX_RE.sub("", flat, count=1))
+            for action in actions:
+                if DDL_ADD_RE.search(action) and DDL_NOT_NULL_RE.search(action):
+                    if not DDL_DEFAULT_RE.search(action):
+                        return "ALTER TABLE … NOT NULL without DEFAULT"
+        index_hit = DDL_INDEX_RE.search(flat)
+        if index_hit and not DDL_CONCURRENTLY_RE.search(flat):
+            return index_hit.group(0)
+    return ""
+
+
+def _ddl_statement_hit(code: str, path: str) -> str:
+    """Return the first lock-prone/destructive DDL statement text in `code`, or "".
+
+    Only SQL/migration paths are scanned, so English docstrings ("Truncate an oversized comment
+    body...") and Markdown (`CHANGELOG.md`) can never trigger a false DDL warning. `.sql` files are
+    SQL end to end; non-`.sql` migrations (`alembic/versions/*.py`, `prisma/migrations/*.ts`,
+    `db/migrate/*.rb`, `.go`) are only scanned for SQL handed to a migration/SQL API, so prose in a
+    docstring, a log line, or a `CREATE INDEX CONCURRENTLY` string is never reclassified.
+    """
+    if not MIGRATION_PATH_RE.search(path):
+        return ""
+    snippet = code[:DDL_SCAN_CHARS]
+    if path.lower().endswith(".sql"):
+        return _sql_ddl_hit(snippet, sql_file=True)
+    for match in SQL_STRING_CALL_RE.finditer(snippet):
+        payload = next((group for group in match.groups() if group), "")
+        hit = _sql_ddl_hit(payload, sql_file=False)
+        if hit:
+            return hit
+    return ""
+
+
+def _strip_sql_line_comment(line: str) -> str:
+    """Drop a `-- ...` comment that sits outside `'...'` / `"..."` on a single SQL line.
+
+    Quote-aware, so `SELECT '--'` keeps its literal, and it never touches a `/* ... */` block, which is
+    stripped later on the whole `;`-delimited statement (a block comment can span hunk lines).
+    """
+    out: list[str] = []
+    quote = ""
+    idx = 0
+    end = len(line)
+    while idx < end:
+        ch = line[idx]
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                if idx + 1 < end and line[idx + 1] == quote:
+                    out.append(quote)
+                    idx += 2
+                    continue
+                quote = ""
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            idx += 1
+            continue
+        if line.startswith("--", idx):
+            break
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) -> dict[str, list[str]]:
+    """Return `{path: [hit, ...]}` for `.sql` DDL statements overlapping an added hunk line.
+
+    Line-at-a-time scanning misses `ALTER TABLE users\n  ADD COLUMN plan text NOT NULL;`, so hunk
+    content is accumulated into `;`-terminated statements (bounded by `DDL_SCAN_CHARS`, `--` comments
+    skipped). `stmt_has_add` gates the probe: a statement built purely from unchanged context lines is
+    never reported, so a pre-existing lock-prone statement above the diff stays silent. Test fixtures are
+    never schema changes, and `allowed_paths` (the review bundle) keeps out-of-bundle files silent.
+    """
+    hits: dict[str, list[str]] = {}
+    cur_path = ""
+    in_hunk = False
+    buf: list[str] = []
+    size = 0
+    stmt_has_add = False
+
+    def _flush() -> None:
+        nonlocal buf, size, stmt_has_add
+        if stmt_has_add and cur_path:
+            hit = _sql_ddl_hit("\n".join(buf), sql_file=True)
+            if hit:
+                bucket = hits.setdefault(cur_path, [])
+                if hit not in bucket:
+                    bucket.append(hit)
+        buf = []
+        size = 0
+        stmt_has_add = False
+
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("diff --git "):
+            _flush()
+            cur_path = ""
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if raw.startswith("--- "):
+                continue
+            if raw.startswith("+++ "):
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = (
+                    new_p
+                    if new_p.lower().endswith(".sql")
+                    and not is_ignored_path(new_p)
+                    and not _is_test_path(new_p)
+                    and (allowed_paths is None or new_p in allowed_paths)
+                    else ""
+                )
+                continue
+            if HUNK_NEW_LINE_RE.match(raw):
+                in_hunk = True
+            continue
+        if raw.startswith("@@"):
+            _flush()
+            continue
+        if not cur_path or raw.startswith("\\") or raw.startswith("-") or raw[:1] not in ("+", " "):
+            continue
+        added = raw.startswith("+")
+        # `-- ...` comments are stripped *before* the `;` split, so a `;` mentioned in a comment never
+        # terminates the statement and `CREATE INDEX idx ON t (id) -- add CONCURRENTLY later` keeps the
+        # real statement (and therefore flags the missing CONCURRENTLY).
+        text = _strip_sql_line_comment(raw[1:])
+        if not text.strip():
+            continue
+        segments = text.split(";")
+        for idx, segment in enumerate(segments):
+            if segment.strip():
+                if added:
+                    stmt_has_add = True
+                # Only the first `DDL_SCAN_CHARS` characters are buffered, but a wide statement is never
+                # wiped mid-flight: dropping `buf` here would lose every `ADD ... NOT NULL` action that
+                # follows a long column list and silently excuse `NOT NULL without DEFAULT`.
+                if size < DDL_SCAN_CHARS:
+                    keep = segment[: DDL_SCAN_CHARS - size]
+                    buf.append(keep)
+                    size += len(keep)
+            if idx < len(segments) - 1:
+                _flush()
+    _flush()
+    return hits
+
+
+def _scan_multiline_sql_string_ddl(
+    diff_text: str, allowed_paths: set[str] | None = None
+) -> dict[str, list[str]]:
+    '''Return `{path: [hit, ...]}` for multi-line SQL strings in non-`.sql` migration hunks.
+
+    A triple-quoted `op.execute(...)` block spanning several lines is invisible to the line-at-a-time pass,
+    so whole hunks of `MIGRATION_PATH_RE` files that are not `.sql` are accumulated (bounded by
+    `SQL_STRING_HUNK_CHARS`) and re-scanned with `SQL_STRING_CALL_RE`. Only a call whose text spans a line
+    break *and* whose span overlaps a `+` line is reported, so an unchanged context
+    `op.execute("""...""")` in a hunk that merely added an import or a blank line stays silent, while
+    `op.execute(\n  "DROP TABLE t"\n)` is still scanned.
+    '''
+    hits: dict[str, list[str]] = {}
+    cur_path = ""
+    in_hunk = False
+    buf: list[str] = []
+    size = 0
+    added_spans: list[tuple[int, int]] = []  # character spans of `+` lines inside the accumulated hunk
+
+    def _flush() -> None:
+        nonlocal buf, size, added_spans
+        if added_spans and cur_path:
+            text = "\n".join(buf)
+            for match in SQL_STRING_CALL_RE.finditer(text):
+                if "\n" not in match.group(0):
+                    continue  # single-line calls are already covered line by line
+                # Gate on the SQL string literal itself, not on the whole call: a pre-existing
+                # `op.execute("""DROP TABLE old_users;""")` whose only `+` line is a `# comment` outside
+                # the literal must stay silent, while `"DROP TABLE t"` on an added line still overlaps.
+                group_idx = next((gi for gi in range(1, 5) if match.group(gi) is not None), 0)
+                start, stop = match.span(group_idx) if group_idx else match.span()
+                if not any(start < span_end and stop > span_start for span_start, span_end in added_spans):
+                    continue  # purely pre-existing context: this hunk never touched the SQL payload
+                payload = match.group(group_idx) if group_idx else ""
+                hit = _sql_ddl_hit(payload, sql_file=False)
+                if hit:
+                    bucket = hits.setdefault(cur_path, [])
+                    if hit not in bucket:
+                        bucket.append(hit)
+        buf = []
+        size = 0
+        added_spans = []
+
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("diff --git "):
+            _flush()
+            cur_path = ""
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if raw.startswith("--- "):
+                continue
+            if raw.startswith("+++ "):
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = (
+                    new_p
+                    if not new_p.lower().endswith(".sql")
+                    and bool(MIGRATION_PATH_RE.search(new_p))
+                    and not is_ignored_path(new_p)
+                    and not _is_test_path(new_p)
+                    and (allowed_paths is None or new_p in allowed_paths)
+                    else ""
+                )
+                continue
+            if HUNK_NEW_LINE_RE.match(raw):
+                in_hunk = True
+            continue
+        if raw.startswith("@@"):
+            _flush()
+            continue
+        if raw[:1] not in ("+", " "):
+            continue
+        if cur_path and size <= SQL_STRING_HUNK_CHARS:
+            line_text = raw[1:]
+            if raw.startswith("+"):
+                # Offsets are tracked on the joined text (including this line's newline), so an added
+                # line — even a blank one — overlaps iff it sits inside `match.span()`.
+                added_spans.append((size, size + len(line_text) + 1))
+            buf.append(line_text)
+            size += len(line_text) + 1
+    _flush()
+    return hits
+
+
+def scan_deterministic_risks(
+    diff_text: str, max_items: int = 10, allowed_paths: set[str] | None = None
+) -> list[str]:
+    """0-token heuristic scan for caller-visible breakage: signature drift, lock-prone DDL, dropped env defaults.
+
+    `allowed_paths` scopes the scan to the files actually under review, so a risk signal from an out-of-bundle
+    file is never raised against a bundle that does not own it.
+    """
+    if not diff_text:
+        return []
+
+    def _allowed(path: str) -> bool:
+        return allowed_paths is None or path in allowed_paths
+
+    risks: list[str] = []
+    removed, added = _sig_maps(diff_text)
+    for path, syms in removed.items():
+        if not _allowed(path):
+            continue
+        new_syms = added.get(path, {})
+        for sym, arity in syms.items():
+            new_arity = new_syms.get(sym)
+            if sym in new_syms:
+                # A multi-line formatted signature (arity `None`) is never diffed by count.
+                if arity is None or new_arity is None or arity == new_arity:
+                    continue
+                verb = "changed parameters"
+            else:
+                verb = "removed"
+            risks.append(
+                f"- `{path}`: public signature `{sym}` was {verb} — verify all external callers and tests."
+            )
+            if len(risks) >= max_items:
+                return risks
+
+    removed_env: dict[str, dict[str, str]] = {}
+    kept_env: dict[str, set[str]] = {}
+    ddl_paths: set[str] = set()
+    for path, sign, code in _iter_diff_changes(diff_text):
+        if not _allowed(path):
+            continue
+        m = ENV_FALLBACK_RE.search(code)
+        key = next((g for g in (m.groups() if m else ()) if g), "")
+        if key and sign == "-":
+            removed_env.setdefault(path, {})[key] = code.strip()[:70]
+        elif key:
+            kept_env.setdefault(path, set()).add(key)
+
+        if sign != "+":
+            continue
+        snippet = code[:200].strip().replace("`", "'")
+        # `.sql` files are handled whole-statement by `_scan_sql_hunk_ddl`: scanning them line by line would
+        # read `CREATE INDEX\n  CONCURRENTLY idx ON t (id);` as a bare `CREATE INDEX` on line 1.
+        ddl_hit = "" if path.lower().endswith(".sql") else _ddl_statement_hit(code, path)
+        if ddl_hit:
+            ddl_paths.add(path)
+            risks.append(
+                f"- `{path}`: destructive or lock-prone DDL detected (`{ddl_hit[:60]}` in `{snippet[:70]}`) "
+                "— verify rollout safety and idempotency."
+            )
+            if len(risks) >= max_items:
+                return risks
+
+    # Multi-line statements (`ALTER TABLE users\n  ADD COLUMN …  NOT NULL;`) and multi-line `op.execute("""
+    # … """)` payloads are invisible to the line-at-a-time pass above; a path that already reported one
+    # statement keeps its single risk entry.
+    hunk_hits = _scan_sql_hunk_ddl(diff_text, allowed_paths=allowed_paths)
+    for extra_path, extra_hits in _scan_multiline_sql_string_ddl(
+        diff_text, allowed_paths=allowed_paths
+    ).items():
+        bucket = hunk_hits.setdefault(extra_path, [])
+        bucket.extend(hit for hit in extra_hits if hit not in bucket)
+    for path, path_hits in hunk_hits.items():
+        if path in ddl_paths:
+            continue
+        for ddl_hit in path_hits:
+            risks.append(
+                f"- `{path}`: destructive or lock-prone DDL detected (`{ddl_hit[:60]}`) — verify rollout safety "
+                "and idempotency."
+            )
+            if len(risks) >= max_items:
+                return risks
+
+    for path, keys in removed_env.items():
+        for key, snippet in keys.items():
+            if key in kept_env.get(path, set()):
+                continue
+            risks.append(
+                f"- `{path}`: fallback default for `{key}` was dropped (`{snippet}`) — verify callers "
+                "still handle the missing/unconfigured case."
+            )
+            if len(risks) >= max_items:
+                return risks
+    return risks
+
+
+def detect_diff_aspects(diff_text: str, allowed_paths: set[str] | None = None) -> list[str]:
+    """Return aspect-specific micro-checklists implied by the *added* lines of `diff_text`."""
+    if not diff_text:
+        return []
+    aspects: list[str] = []
+    changes = [
+        change
+        for change in _iter_diff_changes(diff_text)
+        if allowed_paths is None or change[0] in allowed_paths
+    ]
+    if any(ERROR_HANDLING_RE.search(code) for _, sign, code in changes if sign == "+"):
+        aspects.append(
+            "- **Silent-Failure Audit:** error/fallback handling changed — enumerate the concrete unexpected error "
+            "types (network timeout, DB constraint violation, permission denial, malformed upstream payload, empty "
+            "response) that each changed `catch`/`except`/`|| fallback` block could now hide silently, and verify every "
+            "hidden failure is surfaced to the caller or to logs/telemetry instead of being swallowed."
+        )
+    if any(sign == "+" and MIGRATION_PATH_RE.search(path) for path, sign, _ in changes):
+        aspects.append(
+            "- **Rollout Safety Audit:** migration/schema change — check lock duration on live tables, idempotency "
+            "(safe re-run), backfill strategy, and that the deploy order (expand → migrate → contract) keeps the "
+            "previous app version working."
+        )
+    if any(sign == "+" and (AUTH_TOUCH_RE.search(code) or AUTH_TOUCH_RE.search(path)) for path, sign, code in changes):
+        aspects.append(
+            "- **Auth & Tenant-Boundary Audit:** auth/permission/tenant code touched — verify every new path enforces "
+            "server-side identity and tenant scoping, and that denials fail closed (no implicit allow on missing claim)."
+        )
+    return aspects
 
 
 def clean_body(text: str, limit: int = 1200) -> str:
@@ -663,7 +1880,10 @@ def extract_downvoted_feedback(data: dict) -> list[str]:
                 continue
             td = ((c.get("reactions") or {}).get("totalCount")) or 0
             if td > 0:
-                downvoted.append(f"- `{path}:{ln}` (👎 downvoted): {clean_body(raw_body, limit=260)}")
+                # Redact on the full body first: a token straddling the character limit would otherwise
+                # leak a partial `ghp_xxxxxx` prefix into the (trusted) prompt.
+                body = clean_body(redact_sensitive_tokens(raw_body), limit=260)
+                downvoted.append(f"- `{path}:{ln}` (👎 downvoted): {body}")
     return downvoted[-15:]
 
 
@@ -687,9 +1907,12 @@ query($owner: String!, $name: String!) {
     pullRequests(first: 12, states: [MERGED, CLOSED], orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
         number
+        state
         reviewThreads(last: 25) {
           nodes {
             path
+            isResolved
+            isOutdated
             comments(first: 6) {
               nodes {
                 author { __typename login }
@@ -714,47 +1937,157 @@ PUSHBACK_CUE_RE = re.compile(
     r"|cố tình|chủ đích|không phải lỗi|không cần",
     re.IGNORECASE,
 )
-FIXED_ACK_RE = re.compile(r"^(?:fixed\s+in\b|pushed\s+`|addressed\s+in\b|done\b)", re.IGNORECASE)
+FIXED_ACK_RE = re.compile(r"\b(?:fixed\s+in\b|pushed\s+`|addressed\s+in\b)", re.IGNORECASE)
 CHANGED_SYMBOL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"),
+    re.compile(r"^\s*export\s+const\s+([A-Za-z_][A-Za-z0-9_]{3,})\s*=\s*(?:async\s*)?\("),
     re.compile(r"^\s*export\s+(?:interface|type|class|enum|const)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"),
     re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]{3,})\s*\("),
     re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Z][A-Za-z0-9_]{3,})\s*\("),
-    re.compile(r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"),
+    re.compile(
+        r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"
+    ),
+    re.compile(
+        r"^\s*(?:public\s+|protected\s+)?(?:static\s+)?(?:async\s+)?([A-Za-z_][A-Za-z0-9_]{3,})\s*\([^;]*\{\s*$"
+    ),
 )
 SKIP_SYMBOL_NAMES = {
     "main", "test", "init", "setup", "default", "index", "config", "options", "props", "state",
 }
+CONTROL_SYMBOL_NAMES = {
+    "if", "else", "elif", "for", "foreach", "while", "switch", "case", "catch", "try", "finally",
+    "except", "return", "function", "constructor", "with", "using", "when", "unless", "match", "guard",
+    "loop", "defer", "synchronized", "lock", "select",
+}
 
 
-def extract_changed_symbols(diff_text: str, max_symbols: int = 12) -> list[tuple[str, str]]:
+def _python_symbols_in_hunks(
+    path: str, line_numbers: set[int], worktree_root: str, max_symbols: int
+) -> list[str]:
+    """AST-resolve non-private `def`/`async def`/`class` (incl. methods) whose span covers a changed line."""
+    if not path.endswith(".py") or not line_numbers:
+        return []
+    source = _read_text(os.path.join(worktree_root, path), max_bytes=524288)
+    if not source:
+        return []
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    lo, hi = min(line_numbers), max(line_numbers)
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        name = node.name
+        if name.startswith("_"):
+            continue
+        start = getattr(node, "lineno", 0)
+        end = getattr(node, "end_lineno", None) or start
+        if start > hi or end < lo:
+            continue
+        if any(start <= ln <= end for ln in line_numbers):
+            names.append(name)
+            if len(names) >= max_symbols:
+                break
+    return names
+
+
+def extract_changed_symbols(
+    diff_text: str, max_symbols: int = 14, worktree_root: str = "."
+) -> list[tuple[str, str]]:
     """Return `[(symbol_name, defining_path)]` for public/exported declarations modified in `diff_text`."""
     if not diff_text:
         return []
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
     cur_path = ""
+    old_path = ""
+    new_line = 0
+    in_hunk = False
+    touched: dict[str, set[int]] = {}
     for raw in diff_text.splitlines():
-        if raw.startswith("+++ b/"):
-            cur_path = raw[6:].strip()
+        if raw.startswith("diff --git "):
+            cur_path = ""
+            old_path = ""
+            new_line = 0
+            in_hunk = False
             continue
-        if not cur_path or IGNORED_RE.search(cur_path) or "/test" in cur_path or cur_path.startswith("test"):
+        if not in_hunk:
+            # File headers are never content: `---`/`+++` name the file, and only a non-`/dev/null`
+            # `+++` side sets the new path (a deleted file keeps its old path so removed symbols count).
+            if raw.startswith("--- "):
+                old_path = _strip_diff_side_prefix(raw[4:], "a/")
+                continue
+            if raw.startswith("+++ "):
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = new_p if new_p else old_path
+                continue
+            if raw in ("---", "+++"):
+                continue
+            hunk_m = HUNK_NEW_LINE_RE.match(raw)
+            if hunk_m:
+                new_line = int(hunk_m.group(1))
+                in_hunk = True
             continue
-        if len(raw) < 2 or raw[0] not in ("+", "-") or raw.startswith(("+++", "---")):
+        if raw.startswith("@@"):
+            # A later hunk of the same file restarts the new-side line counter.
+            m = HUNK_NEW_LINE_RE.match(raw)
+            new_line = int(m.group(1)) if m else 0
             continue
+        if raw.startswith("\\"):
+            # `\ No newline at end of file` is metadata, not a content line.
+            continue
+        if not cur_path or is_ignored_path(cur_path) or _is_test_path(cur_path):
+            continue
+        if raw.startswith(" "):
+            new_line += 1
+            continue
+        if not raw.startswith("+") and not raw.startswith("-"):
+            continue
+        # Inside a hunk every `+` line is added content, including `+ ` / `+""` / `+++ text`
+        # continuations of a multiline string; only the line counter and symbol scan care.
+        if raw.startswith("+"):
+            if new_line:
+                touched.setdefault(cur_path, set()).add(new_line)
+            new_line += 1
         code = raw[1:]
         for pat in CHANGED_SYMBOL_PATTERNS:
             m = pat.match(code)
             if not m:
                 continue
             sym = m.group(1)
-            if sym.lower() in SKIP_SYMBOL_NAMES or sym in seen:
+            if sym.lower() not in SKIP_SYMBOL_NAMES and sym.lower() not in CONTROL_SYMBOL_NAMES:
+                if sym not in seen:
+                    seen.add(sym)
+                    found.append((sym, cur_path))
+            break
+        if len(found) >= max_symbols:
+            return found
+
+    for path, line_numbers in touched.items():
+        for sym in _python_symbols_in_hunks(path, line_numbers, worktree_root, max_symbols):
+            if sym in seen:
                 continue
             seen.add(sym)
-            found.append((sym, cur_path))
+            found.append((sym, path))
             if len(found) >= max_symbols:
                 return found
     return found
+
+
+def _definition_snippet(source: str, sym: str) -> str:
+    """Return one short `interface`/`type`/`struct`/`class` definition line declaring `sym`."""
+    if not source:
+        return ""
+    pat = re.compile(
+        rf"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:public\s+|protected\s+)?(?:static\s+)?"
+        rf"(?:abstract\s+)?(?:interface|type|struct|class|trait|enum)\s+{re.escape(sym)}\b"
+    )
+    for ln in source.splitlines():
+        if pat.search(ln) and ln.strip():
+            return ln.strip()[:110]
+    return ""
 
 
 def build_downstream_caller_map(
@@ -764,7 +2097,7 @@ def build_downstream_caller_map(
     max_callers_per_symbol: int = 5,
 ) -> str:
     """Locate external `file:line` references outside `changed_paths` for modified declarations."""
-    symbols = extract_changed_symbols(diff_text)
+    symbols = extract_changed_symbols(diff_text, worktree_root=worktree_root)
     if not symbols:
         return ""
     changed_set = set(changed_paths)
@@ -812,17 +2145,30 @@ def build_downstream_caller_map(
                 hits_by_sym[s].append(f"`{rel_path}:{line_no}` (`{snippet[:90]}`)")
 
     lines: list[str] = []
+    source_cache: dict[str, str] = {}
     for sym, def_path in symbols:
         refs = hits_by_sym.get(sym) or []
-        if refs:
-            lines.append(f"- **`{sym}`** (modified in `{def_path}`) → external callers: " + ", ".join(refs))
-    return "\n".join(lines)[:2800]
+        if not refs:
+            continue
+        if def_path not in source_cache:
+            source_cache[def_path] = _read_text(os.path.join(worktree_root, def_path), max_bytes=262144)
+        def_line = _definition_snippet(source_cache[def_path], sym)
+        entry = f"- **`{sym}`** (modified in `{def_path}`) → external callers: " + ", ".join(refs)
+        if def_line:
+            entry += f" | definition: `{def_line}`"
+        lines.append(entry)
+    return "\n".join(lines)[:3400]
 
 
 def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None = None, max_items: int = 12) -> list[str]:
-    """Extract concise team learnings from closed/merged PR Huggy threads that received 👎 or maintainer pushback."""
-    items: list[str] = []
-    seen_titles: set[str] = set()
+    """Extract concise team learnings from closed/merged PR Huggy threads that received 👎 or maintainer pushback.
+
+    Only explicit signals count: a 👎 reaction or a maintainer reply carrying a pushback cue. GitHub's
+    `isOutdated` says nothing about whether a fix landed in a caller file, so a resolved-but-not-outdated
+    thread is never read as an implicit dismissal.
+    """
+    explicit: list[str] = []
+    explicit_seen: set[str] = set()
     for pr_node in pr_nodes or []:
         if not pr_node or pr_node.get("number") == current_pr:
             continue
@@ -848,26 +2194,32 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
                 r_assoc = (reply.get("authorAssociation") or "").upper()
                 if r_assoc and r_assoc not in {"OWNER", "MEMBER", "COLLABORATOR"}:
                     continue
-                r_body = clean_body(reply.get("body") or "", limit=220).strip()
-                if not r_body or FIXED_ACK_RE.match(r_body) or r_body.startswith(("@huggy", "@pi", "/")):
+                r_body = clean_body(redact_sensitive_tokens(reply.get("body") or ""), limit=220).strip()
+                # A mid-sentence acknowledgment (`Good catch — fixed in abc123`) is still an acknowledgment.
+                if (
+                    not r_body
+                    or (FIXED_ACK_RE.search(r_body) and not PUSHBACK_CUE_RE.search(r_body))
+                    or r_body.startswith(("@huggy", "@pi", "/"))
+                ):
                     continue
                 if PUSHBACK_CUE_RE.search(r_body):
                     human_pushback = f"@{r_author.get('login')}: {r_body}"
                     break
             if downvotes <= 0 and not human_pushback:
                 continue
-            cleaned_finding = clean_body(first_body, limit=180).splitlines()
+            # Redact before the 180-char clean and the 140-char head slice so no partial token escapes.
+            cleaned_finding = clean_body(redact_sensitive_tokens(first_body), limit=180).splitlines()
             finding_head = next((ln.strip() for ln in cleaned_finding if ln.strip()), "")[:140]
             dedupe_key = re.sub(r"[^a-z0-9]+", " ", finding_head.lower()).strip()[:60]
-            if not dedupe_key or dedupe_key in seen_titles:
+            if not dedupe_key:
                 continue
-            seen_titles.add(dedupe_key)
             path = t.get("path") or "repo"
+            if dedupe_key in explicit_seen or len(explicit) >= max_items:
+                continue
+            explicit_seen.add(dedupe_key)
             note = human_pushback if human_pushback else "Maintainer reacted 👎 (dismissed as noise/unwanted)"
-            items.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
-            if len(items) >= max_items:
-                return items
-    return items
+            explicit.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
+    return explicit[:max_items]
 
 
 def fetch_repo_team_learnings(
@@ -879,7 +2231,7 @@ def fetch_repo_team_learnings(
 ) -> str:
     """Combine `.github/huggy-learnings.md` (from trusted base) with mined PR pushback learnings."""
     sections: list[str] = []
-    pinned_doc = load_base_git_file(".github/huggy-learnings.md", base_ref=base_ref).strip()
+    pinned_doc = redact_sensitive_tokens(load_base_git_file(".github/huggy-learnings.md", base_ref=base_ref)).strip()
     if pinned_doc:
         sections.append(pinned_doc[:4000])
     if owner and name and token:
@@ -907,6 +2259,104 @@ def fetch_repo_team_learnings(
     return "\n\n".join(sections).strip()
 
 
+BUGFIX_GREP_ARGS: tuple[str, ...] = (
+    "--grep=fix",
+    "--grep=revert",
+    "--grep=hotfix",
+    "--grep=race",
+    "--grep=security",
+)
+AI_AUTHOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("anthropic", re.compile(r"\b(?:claude|anthropic)\b", re.I)),
+    ("openai", re.compile(r"\b(?:codex|openai|chatgpt|gpt-[0-9oa-z]|gpt\b)", re.I)),
+    ("google", re.compile(r"\b(?:gemini|google\s+ai|bard)\b", re.I)),
+)
+# Branch prefixes and agent accounts are *explicit* attribution signals; cursor's default agents are
+# OpenAI-backed, so its prefix maps to `openai` (revisit if that ever stops being true).
+AI_BRANCH_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("claude", "anthropic"),
+    ("codex", "openai"),
+    ("cursor", "openai"),
+    ("gemini", "google"),
+)
+AI_BRANCH_PREFIX_RE = re.compile(r"^(claude|codex|cursor|gemini)[/-]", re.I)
+AI_AGENT_LOGIN_RE = re.compile(
+    r"^(?:claude|codex|cursor|gemini(?:-code-assist)?|copilot|copilot-swe-agent|github-copilot|aider|devin|openhands|jules|continue)(?:\[bot\])?$",
+    re.I,
+)
+# Only explicit attribution trailers count — never arbitrary PR/commit prose.
+AI_ATTRIBUTION_RE = re.compile(
+    r"(?im)^\s*(?:co-authored-by:|generated (?:with|by)\b|🤖\s*generated with\b).*$"
+)
+
+
+def _ai_family_for_token(text: str) -> str:
+    """Return the AI family named by an explicit attribution token ("" when no family token appears)."""
+    for family, pat in AI_AUTHOR_PATTERNS:
+        if pat.search(text or ""):
+            return family
+    return ""
+
+
+def fetch_git_bugfix_history(
+    changed_paths: list[str], base_ref: str | None = None, max_files: int = 4
+) -> str:
+    """Return recent bugfix/revert/hotfix commits touching up to `max_files` changed paths ("" on error)."""
+    paths = [p for p in changed_paths if p and not is_ignored_path(p)][:max_files]
+    if not paths:
+        return ""
+    cmd = ["git", "log", base_ref or "HEAD", "-n", "6", "--oneline", "-i", *BUGFIX_GREP_ARGS, "--", *paths]
+    try:
+        out = subprocess.check_output(
+            cmd, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL, timeout=4
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError) as exc:
+        # A missing base ref (e.g. a non-git temp dir), an unusable `git` binary, or a latin-1 commit
+        # message must never crash the context build: warn once on stderr and continue with no history.
+        sys.stderr.write(f"warning: could not read git bugfix history ({exc})\n")
+        return ""
+    lines = [redact_sensitive_tokens(ln.strip()) for ln in out.splitlines() if ln.strip()][:12]
+    return "\n".join(f"- `{ln}`" for ln in lines)[:1200]
+
+
+def detect_ai_author_family(data: dict) -> str:
+    """Detect the AI author family (`anthropic` / `openai` / `google`) behind a PR, else "".
+
+    Only explicit attribution signals count: a bot/agent `author.login`, an agent branch prefix, or a
+    `Co-authored-by:` / `Generated with ...` trailer line in the PR body or a commit message. Arbitrary
+    PR/commit prose is never scanned, so a human description mentioning "Anthropic" or "OpenAI"
+    cannot flip model routing.
+    """
+    pr = (((data.get("data") or {}).get("repository") or {}).get("pullRequest")) or {}
+    if not pr:
+        return ""
+    branch = AI_BRANCH_PREFIX_RE.match((pr.get("headRefName") or "").strip())
+    if branch:
+        token = branch.group(1).lower()
+        family = next((fam for prefix, fam in AI_BRANCH_PREFIXES if token == prefix), "")
+        if family:
+            return family
+    login = ((pr.get("author") or {}).get("login") or "").strip()
+    if login and (login.lower().endswith("[bot]") or AI_AGENT_LOGIN_RE.match(login)):
+        handle = re.sub(r"\[bot\]$", "", login, flags=re.I).lower()
+        family = _ai_family_for_token(handle) or next(
+            (fam for prefix, fam in AI_BRANCH_PREFIXES if handle.startswith(prefix)), ""
+        )
+        if family:
+            return family
+    attributions = [(pr.get("body") or "")[:4000]]
+    for c in ((pr.get("commits") or {}).get("nodes")) or []:
+        commit = (c or {}).get("commit") or {}
+        attributions.append(commit.get("messageHeadline") or "")
+        attributions.append((commit.get("messageBody") or "")[:1500])
+    for text in attributions:
+        for line in AI_ATTRIBUTION_RE.findall(text):
+            family = _ai_family_for_token(line)
+            if family:
+                return family
+    return ""
+
+
 def format_pr_context(
     data: dict,
     comment_id: int | None = None,
@@ -924,6 +2374,8 @@ def format_pr_context(
     blast_radius: dict[str, int] | None = None,
     team_learnings: str = "",
     symbol_callers: str = "",
+    git_bugfix_history: str = "",
+    static_hints: str = "",
 ) -> str:
     pr = (((data.get("data") or {}).get("repository") or {}).get("pullRequest")) or {}
     if not pr:
@@ -1050,17 +2502,52 @@ def format_pr_context(
             symbol_callers.strip(),
         ]
 
-    if body:
-        out += ["", "### Current PR Description", "", body]
-    else:
-        out += ["", "### Current PR Description", "", "*(empty — no PR description provided yet)*"]
-
+    # The review bundle is the authoritative scope for mechanical signals: parsed before any risk/aspect scan
+    # so an out-of-bundle file can never raise a signal against a bundle that does not own it.
     parsed_files = (
         bundle_files
         if bundle_files is not None
         else (parse_annotated_files(diff_text, extra_generated_globs) if diff_text else [])
     )
     bundle_path_set = {f["path"] for f in parsed_files}
+    allowed_paths = bundle_path_set if bundle_files is not None else None
+
+    risk_signals = scan_deterministic_risks(diff_text, allowed_paths=allowed_paths)
+    if risk_signals:
+        out += [
+            "",
+            "### Deterministic Risk Signals (Verify Callers & Rollout)",
+            "Detected mechanically from the diff. Confirm or refute each signal in context before reporting:",
+            "",
+            *risk_signals,
+        ]
+
+    if static_hints.strip():
+        out += [
+            "",
+            "### Static Analysis & Syntax Hints (Verify in Context — Never Copy Blindly)",
+            "Compiler/linter output can be stale, about generated code, or about lines untouched by this PR. Verify in context before reporting:",
+            "",
+            static_hints.strip(),
+        ]
+
+    if git_bugfix_history.strip():
+        out += [
+            "",
+            "### Recent Bugfix & Revert History on Touched Files",
+            "Earlier fix/revert/hotfix commits touched files in this PR — check whether this change reintroduces a bug that was already fixed:",
+            "",
+            git_bugfix_history.strip(),
+        ]
+
+    aspects = detect_diff_aspects(diff_text, allowed_paths=allowed_paths)
+    if aspects:
+        out += ["", "### Aspect-Specific Audit Checks", "", *aspects]
+
+    if body:
+        out += ["", "### Current PR Description", "", body]
+    else:
+        out += ["", "### Current PR Description", "", "*(empty — no PR description provided yet)*"]
 
     if incremental_diff_text and last_reviewed_sha:
         inc_parsed = parse_annotated_files(incremental_diff_text, extra_generated_globs)
@@ -1162,6 +2649,8 @@ def format_pr_context(
             if (start_l and end_l and start_l != end_l)
             else (f"`{path}:{end_l}`" if end_l else f"`{path}`")
         )
+        # Neutral label: `isOutdated` only means "the flagged line moved", never "no fix landed" (a fix
+        # often lands in the caller file), so a resolved thread is never called a dismissal here.
         flags = ["RESOLVED" if t.get("isResolved") else "OPEN"]
         if t.get("isOutdated"):
             flags.append("outdated")
@@ -1341,12 +2830,14 @@ def main() -> int:
 
     symbol_callers = build_downstream_caller_map(diff_text, changed_paths)
     team_learnings = fetch_repo_team_learnings(owner, name, token, current_pr=pr, base_ref=trusted_ref)
+    git_bugfix_history = fetch_git_bugfix_history(changed_paths, base_ref=trusted_ref)
 
     data: dict = {}
     last_sha: str | None = None
     inc_diff = ""
     failed_ci_logs = ""
     extra_direct_issues: list[dict] = []
+    ai_author_family = ""
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -1368,6 +2859,7 @@ def main() -> int:
         extra_direct_issues = fetch_extra_direct_issues(
             repo, token, pr, existing_issue_nums, cand_issue_nums
         )
+        ai_author_family = detect_ai_author_family(data)
         md = format_pr_context(
             data,
             comment_id=comment_id,
@@ -1381,6 +2873,7 @@ def main() -> int:
             extra_direct_issues=extra_direct_issues,
             team_learnings=team_learnings,
             symbol_callers=symbol_callers,
+            git_bugfix_history=git_bugfix_history,
         )
     except Exception as exc:
         sys.stderr.write(f"warning: could not fetch PR context ({exc}); continuing without it\n")
@@ -1398,6 +2891,8 @@ def main() -> int:
                 "has_deep_label": has_deep_review_label(data),
                 "team_learnings": team_learnings,
                 "symbol_callers": symbol_callers,
+                "git_bugfix_history": git_bugfix_history,
+                "ai_author_family": ai_author_family,
             },
             mfh,
         )
