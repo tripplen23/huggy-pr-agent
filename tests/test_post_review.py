@@ -4416,10 +4416,29 @@ const count = 1;
         self.assertEqual(action_text.count('mkdir -p "$lint_ws/src"'), 2)
         self.assertEqual(action_text.count('chmod 0750 "$lint_ws"'), 2)
         self.assertEqual(action_text.count('chown "$(id -u):$nobody_grp" "$lint_ws"'), 2)
-        # Both hint steps stage the workspace with `stage_tracked_checkout()` — a tracked-`HEAD` export —
-        # and never with `cp -a .`, which would carry `.git`, untracked files, and `.gitignore`d runner
-        # secrets (a persistent self-hosted runner's `.env`) into a directory `nobody` can read.
-        self.assertEqual(action_text.count('git archive --format=tar HEAD | tar -x -C "$lint_ws/src"'), 2)
+        # Both hint steps stage the workspace with `stage_tracked_checkout()` — a tracked-`HEAD` export
+        # through a THROWAWAY index — and never with `cp -a .`, which would carry `.git`, untracked files,
+        # and `.gitignore`d runner secrets (a persistent self-hosted runner's `.env`) into a directory
+        # `nobody` can read. `git archive` is gone on purpose: it honours the untrusted PR tree's
+        # `.gitattributes` `export-ignore`/`export-subst`, which could silently strip files from the export.
+        self.assertEqual(action_text.count('GIT_INDEX_FILE="$lint_ws/.idx" git read-tree HEAD'), 2)
+        self.assertEqual(
+            action_text.count(
+                'GIT_INDEX_FILE="$lint_ws/.idx" git -c core.quotePath=false checkout-index -a -f '
+                '--prefix="$lint_ws/src/"'
+            ),
+            2,
+        )
+        self.assertEqual(action_text.count('rm -f "$lint_ws/.idx"'), 2)
+        # The prose explains WHY `git archive` is banned, so count only executable lines: no `git archive`
+        # command survives anywhere in the action.
+        self.assertEqual(
+            "\n".join(
+                ln for ln in action_text.splitlines() if not ln.lstrip().startswith("#")
+            ).count("git archive"),
+            0,
+        )
+        self.assertEqual(action_text.count("git archive --format=tar"), 0)
         self.assertEqual(action_text.count("stage_tracked_checkout() {"), 2)
         self.assertEqual(action_text.count("! stage_tracked_checkout \\"), 4)
         self.assertEqual(action_text.count('cp -a . "$lint_ws/src/"'), 0)
@@ -4958,8 +4977,9 @@ const count = 1;
                         runner=gate_runner,
                     )
                 # CR #14: restored to the caller's value (absent here), never left at the patched `live`.
+                # Nit #3/#11: no `assertNotEqual(..., "live")` here — a caller that already exported
+                # `CUSTOM_ORG_SECRET=live` would false-fail even though the patch/restore was correct.
                 self.assertEqual(os.environ.get("CUSTOM_ORG_SECRET"), orig_custom)
-                self.assertNotEqual(os.environ.get("CUSTOM_ORG_SECRET"), "live")
                 self.assertEqual(os.environ.get("PI_API_KEY_ENV"), None)
                 # CR #14b: a secret the caller ALREADY exported is restored to that prior value — the
                 # nested `patch.dict` must not delete it on exit.
@@ -5923,7 +5943,8 @@ const count = 1;
         self.assertLessEqual(len(hints.splitlines()), run_review.STATIC_HINT_MAX_LINES)
 
     def test_v125_action_stage_tracked_checkout_excludes_untracked_and_ignored(self):
-        """Round-5: `stage_tracked_checkout()` exports tracked `HEAD` only and leaves the worktree alone."""
+        """Round-6 (Round-5 regression): `stage_tracked_checkout()` exports tracked `HEAD` only — with a
+        throwaway index instead of `git archive` — and leaves the worktree alone."""
         import shutil
         import subprocess
         import tempfile
@@ -5946,14 +5967,26 @@ const count = 1;
         self.assertEqual(blocks[0], blocks[1], "both hint steps must stage the workspace identically")
         body = textwrap.dedent("\n".join(blocks[0]))
         # The staged tree is a tracked-`HEAD` export: no `.git`, no untracked file, no ignored file, and
-        # `pipefail` in the step shell makes a failing `git archive` OR `tar` fail the staging.
-        self.assertIn('git archive --format=tar HEAD | tar -x -C "$lint_ws/src"', body)
+        # every `git` call is guarded with `|| return 1` so a failing `git read-tree` / `git checkout-index`
+        # fails the staging instead of publishing a half-populated workspace.
+        self.assertIn('GIT_INDEX_FILE="$lint_ws/.idx" git read-tree HEAD || return 1', body)
+        self.assertIn(
+            'GIT_INDEX_FILE="$lint_ws/.idx" git -c core.quotePath=false checkout-index -a -f '
+            '--prefix="$lint_ws/src/" || return 1',
+            body,
+        )
+        self.assertIn('rm -f "$lint_ws/.idx"', body)
+        # `git archive` honours the untrusted PR tree's `.gitattributes` (`export-ignore`/`export-subst`),
+        # which could silently drop files from the lint export, so it must never come back.
+        self.assertNotIn("git archive", body)
+        self.assertNotIn("tar", body)
         self.assertNotIn("cp -a", body)
         self.assertNotIn(".env", body)
         self.assertNotIn("git status", body)
         self.assertNotIn("git clean", body)
 
-        for tool in ("bash", "git", "tar"):
+        # The staging needs no `tar` any more, which is why it is not required here.
+        for tool in ("bash", "git"):
             self.assertIsNotNone(shutil.which(tool), f"{tool} is required for this behavioural check")
 
         script = "\n".join(
@@ -5967,6 +6000,8 @@ const count = 1;
                 'test ! -e "$lint_ws/src/.env"',
                 'test ! -e "$lint_ws/src/scratch.txt"',
                 'test ! -e "$lint_ws/src/.git"',
+                # The throwaway index never outlives the staging.
+                'test ! -e "$lint_ws/.idx"',
                 # The caller worktree is untouched: no checkout/clean ran, and neither local file moved.
                 "test -f .env",
                 "test -f scratch.txt",
@@ -5978,6 +6013,9 @@ const count = 1;
             (worktree / "src").mkdir(parents=True)
             (worktree / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
             (worktree / ".gitignore").write_text(".env\n", encoding="utf-8")
+            # Round-6: the PR tree's own `.gitattributes` bans every path from `git archive` exports. The
+            # throwaway-index export must ignore it entirely, so `src/app.py` is still staged for the linter.
+            (worktree / ".gitattributes").write_text("* export-ignore\n", encoding="utf-8")
             (worktree / ".env").write_text("RUNNER_SECRET=leak-me\n", encoding="utf-8")
             (worktree / "scratch.txt").write_text("only local\n", encoding="utf-8")
             git = [
@@ -5991,11 +6029,20 @@ const count = 1;
             ]
             for cmd in (
                 [*git, "init", "-q"],
-                [*git, "add", "src/app.py", ".gitignore"],
+                [*git, "add", "src/app.py", ".gitignore", ".gitattributes"],
                 [*git, "commit", "-q", "-m", "init"],
             ):
                 done = subprocess.run(cmd, cwd=worktree, capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            # Control: `git archive` under this `.gitattributes` really would produce an EMPTY export, so
+            # the assertions below prove the throwaway-index export is what keeps `src/app.py`.
+            archived = subprocess.run(
+                [*git, "archive", "--format=tar", "HEAD"], cwd=worktree, capture_output=True
+            )
+            self.assertEqual(archived.returncode, 0, archived.stderr)
+            self.assertNotIn(
+                b"app.py", archived.stdout, "`* export-ignore` must empty a `git archive` export"
+            )
             proc = subprocess.run(["bash", "-c", script], cwd=worktree, capture_output=True, text=True)
             staged = next(
                 (ln[3:] for ln in proc.stdout.splitlines() if ln.startswith("WS=")), ""
@@ -6007,17 +6054,31 @@ const count = 1;
                 # `stage_tracked_checkout` exports the tracked tree INTO `$lint_ws/src`, so the repo's own
                 # `src/` lands one level deeper.
                 container = staged_root / "src"
+                # `* export-ignore` in the PR tree's `.gitattributes` is ignored by the throwaway-index
+                # export: the tracked file the linter needs is still there.
                 self.assertTrue((container / "src" / "app.py").is_file())
+                self.assertEqual(
+                    (container / "src" / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n"
+                )
                 self.assertFalse((container / ".env").exists())
                 self.assertFalse((container / "scratch.txt").exists())
                 self.assertFalse((container / ".git").exists())
-                # A tracked `.gitignore` IS part of `HEAD`, so it is exported like any other tracked file.
+                # A tracked `.gitignore`/`.gitattributes` IS part of `HEAD`, so both are exported like any
+                # other tracked file — and nothing else.
                 self.assertTrue((container / ".gitignore").is_file())
-                self.assertEqual(sorted(p.name for p in container.iterdir()), [".gitignore", "src"])
+                self.assertTrue((container / ".gitattributes").is_file())
+                self.assertEqual(
+                    sorted(p.name for p in container.iterdir()),
+                    [".gitattributes", ".gitignore", "src"],
+                )
+                # The throwaway index is deleted before the collector runs, and nothing else leaked into
+                # `$lint_ws` besides the `src/` export directory.
+                self.assertFalse((staged_root / ".idx").exists())
+                self.assertEqual(sorted(p.name for p in staged_root.iterdir()), ["src"])
                 leaked = sorted(
                     str(p.relative_to(staged_root))
                     for p in staged_root.rglob("*")
-                    if p.name in (".env", "scratch.txt") or p.name == ".git"
+                    if p.name in (".env", "scratch.txt", ".idx") or p.name == ".git"
                 )
                 self.assertEqual(leaked, [])
                 # The caller's own worktree still carries both files, byte for byte.
@@ -6032,6 +6093,293 @@ const count = 1;
             finally:
                 if staged:
                     shutil.rmtree(staged, ignore_errors=True)
+
+
+    def test_v126_judge_exit_code_partial_vs_total_and_provisional_find_json(self):
+        """Round-6 Huggy Inline #0 + Nit #7: only a TOTAL Judge failure exits `1`, and the `--phase find`
+        artifacts are partial coverage before the Judge has verified anything."""
+        import json
+        import tempfile
+
+        finder_output = (
+            "## Review by Huggy\n\n**Verdict:** needs changes\n"
+            "**Effort:** 3 · **Security:** No issues\n\n"
+            "### `src/alpha.ts:1` · High · Guard the export\n\nCallers crash on null.\n"
+        )
+
+        def seed(tmp: str) -> None:
+            (pathlib.Path(tmp) / "pi-action" / "prompts").mkdir(parents=True)
+            (pathlib.Path(tmp) / "src").mkdir()
+            (pathlib.Path(tmp) / "src" / "alpha.ts").write_text(
+                "export const value = 1;\n", encoding="utf-8"
+            )
+            (pathlib.Path(tmp) / "pi-action" / "prompts" / "judge.md").write_text(
+                "Judge prompt", encoding="utf-8"
+            )
+            (pathlib.Path(tmp) / "brief-template.md").write_text("Review prompt", encoding="utf-8")
+            (pathlib.Path(tmp) / "rubric.md").write_text("", encoding="utf-8")
+            (pathlib.Path(tmp) / "scoped-rules.md").write_text("", encoding="utf-8")
+            # Pre-seeded so `main()` never falls back to in-process lint collection.
+            (pathlib.Path(tmp) / "static-hints.md").write_text("", encoding="utf-8")
+            (pathlib.Path(tmp) / "diff.patch").write_text(
+                "diff --git a/src/alpha.ts b/src/alpha.ts\n--- a/src/alpha.ts\n+++ b/src/alpha.ts\n"
+                "@@ -0,0 +1,1 @@\n+export const value = 1;\n",
+                encoding="utf-8",
+            )
+            (pathlib.Path(tmp) / "pr-meta.json").write_text("{}", encoding="utf-8")
+
+        def candidate(start: int, title: str) -> dict:
+            return {
+                "path": "src/alpha.ts",
+                "start": start,
+                "end": start,
+                "severity": "high",
+                "rest": f"High · {title}",
+                "body_text": "Callers crash on null.",
+                "confidence": 0.9,
+            }
+
+        def write_stage(tmp: str, cands: list[dict]) -> None:
+            pathlib.Path(tmp, "review-stage.json").write_text(
+                json.dumps(
+                    {
+                        "judge_pending": True,
+                        "num_candidates": len(cands),
+                        "all_candidates": cands,
+                        "max_effort": 3,
+                        "any_sec": False,
+                        "pr_desc": None,
+                        "notes": [],
+                        "has_partial": False,
+                        "num_bundles": 1,
+                        "remaining_sec": 120,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        # 1. Nit #7: the provisional `--phase find` JSON is ALWAYS partial coverage, because no candidate
+        #    has been through the Judge yet — and that phase never invokes the Judge itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd, old_env, old_argv = os.getcwd(), os.environ.copy(), sys.argv[:]
+            old_invoke = run_review.invoke_pi
+            try:
+                os.chdir(tmp)
+                seed(tmp)
+                os.environ.update(
+                    {"RUNNER_TEMP": tmp, "PI_API_KEY": "test-key", "PI_JUDGE_PASS": "true"}
+                )
+                labels: list[str] = []
+
+                def find_only(**kwargs):
+                    labels.append(kwargs.get("label") or "")
+                    return finder_output
+
+                run_review.invoke_pi = find_only
+                find_json = os.path.join(tmp, "find-summary.json")
+                sys.argv = ["run_review.py", "--phase", "find", "--json-out", find_json]
+                self.assertEqual(run_review.main(), 0)
+                self.assertEqual([lbl for lbl in labels if "judge" in lbl], [])
+                provisional = json.loads(pathlib.Path(find_json).read_text(encoding="utf-8"))
+                self.assertTrue(provisional["partial_coverage"], provisional)
+                self.assertEqual(len(provisional["candidates"]), 1)
+                # Nothing was verified, so no confidence may be published.
+                self.assertIsNone(provisional["candidates"][0]["confidence"])
+                stage = json.loads(pathlib.Path(tmp, "review-stage.json").read_text(encoding="utf-8"))
+                self.assertTrue(stage["judge_pending"])
+                self.assertTrue(os.path.isfile(os.path.join(tmp, "review.md")))
+            finally:
+                run_review.invoke_pi = old_invoke
+                sys.argv = old_argv
+                os.chdir(old_cwd)
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        # 2. Huggy Inline #0: one validated decision (`confidence: 92`) for candidate 0 while candidate 1
+        #    stays undecided is PARTIAL coverage, not a failed pass — the step must exit `0`.
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd, old_env, old_argv = os.getcwd(), os.environ.copy(), sys.argv[:]
+            old_invoke = run_review.invoke_pi
+            try:
+                os.chdir(tmp)
+                seed(tmp)
+                write_stage(tmp, [candidate(1, "Guard the export"), candidate(9, "Bound the retry loop")])
+                os.environ.update(
+                    {"RUNNER_TEMP": tmp, "PI_API_KEY": "test-key", "PI_JUDGE_PASS": "true"}
+                )
+                run_review.invoke_pi = lambda **kwargs: json.dumps(
+                    {"decisions": [{"index": 0, "action": "keep", "confidence": 92}]}
+                )
+                judge_json = os.path.join(tmp, "judge-summary.json")
+                sys.argv = ["run_review.py", "--phase", "judge", "--json-out", judge_json]
+                self.assertEqual(run_review.main(), 0)
+                summary = json.loads(pathlib.Path(judge_json).read_text(encoding="utf-8"))
+                self.assertTrue(summary["partial_coverage"], summary)
+                self.assertEqual([c["confidence"] for c in summary["candidates"]], [92, None])
+                # The undecided candidate never lands inline under a fabricated score.
+                self.assertEqual(summary["candidates"][1]["severity"], "low")
+                judged_md = pathlib.Path(tmp, "review.md").read_text(encoding="utf-8")
+                self.assertIn("Judge pass interrupted (partial coverage)", judged_md)
+                self.assertIn("### `src/alpha.ts:1`", judged_md)
+            finally:
+                run_review.invoke_pi = old_invoke
+                sys.argv = old_argv
+                os.chdir(old_cwd)
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        # 3. Zero valid decision rows for a non-empty candidate list is a TOTAL Judge failure: exit `1`.
+        #    A row missing `confidence` is skipped, never defaulted, so nothing was verified.
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd, old_env, old_argv = os.getcwd(), os.environ.copy(), sys.argv[:]
+            old_invoke = run_review.invoke_pi
+            try:
+                os.chdir(tmp)
+                seed(tmp)
+                write_stage(tmp, [candidate(1, "Guard the export")])
+                os.environ.update(
+                    {"RUNNER_TEMP": tmp, "PI_API_KEY": "test-key", "PI_JUDGE_PASS": "true"}
+                )
+                run_review.invoke_pi = lambda **kwargs: json.dumps(
+                    {"decisions": [{"index": 0, "action": "keep"}]}
+                )
+                total_json = os.path.join(tmp, "total-summary.json")
+                sys.argv = ["run_review.py", "--phase", "judge", "--json-out", total_json]
+                self.assertEqual(run_review.main(), 1)
+                total = json.loads(pathlib.Path(total_json).read_text(encoding="utf-8"))
+                self.assertTrue(total["partial_coverage"], total)
+                self.assertIsNone(total["candidates"][0]["confidence"])
+                self.assertIn(
+                    "Judge pass interrupted (partial coverage)",
+                    pathlib.Path(tmp, "review.md").read_text(encoding="utf-8"),
+                )
+            finally:
+                run_review.invoke_pi = old_invoke
+                sys.argv = old_argv
+                os.chdir(old_cwd)
+                os.environ.clear()
+                os.environ.update(old_env)
+
+    def test_v126_sql_literals_heading_versions_and_wide_statements(self):
+        """Round-6 Huggy Inline #2 + Nits #1/#2/#5/#6: `'...'` SQL literals are data, `#not-a-heading`
+        is not an ATX heading, `pyproject.toml` is table-scoped, and a wide statement is never wiped."""
+        import tempfile
+
+        def sql_diff(path: str, body_lines: list[str]) -> str:
+            head = [
+                f"diff --git a/{path} b/{path}",
+                f"+++ b/{path}",
+                f"@@ -0,0 +1,{len(body_lines)} @@",
+            ]
+            return "\n".join(head + ["+" + line for line in body_lines]) + "\n"
+
+        # Nit #2: a `'...'` string VALUE is data, not executable DDL, so an audit row that merely STORES
+        # the text `TRUNCATE TABLE events` is never reported...
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff(
+                    "db/0030_audit.sql",
+                    ["INSERT INTO ddl_audit (sql) VALUES ('TRUNCATE TABLE events');"],
+                )
+            ),
+            [],
+        )
+        # ...while the real statement still is.
+        truncate = fetch_pr_context.scan_deterministic_risks(
+            sql_diff("db/0031_truncate.sql", ["TRUNCATE TABLE events;"])
+        )
+        self.assertEqual(len(truncate), 1, truncate)
+        self.assertIn("`TRUNCATE`", truncate[0])
+
+        # Inline #2: the multi-line `op.execute(...)` re-scan is gated on the SQL LITERAL, not on the whole
+        # call, so adding a `# comment` above a pre-existing `"""DROP TABLE old_users;"""` is not DDL.
+        comment_only = (
+            "diff --git a/alembic/versions/0004_cleanup.py b/alembic/versions/0004_cleanup.py\n"
+            "+++ b/alembic/versions/0004_cleanup.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " op.execute(\n"
+            "+    # comment\n"
+            '     """\n'
+            "     DROP TABLE old_users;\n"
+            '     """\n'
+            " )\n"
+        )
+        self.assertEqual(fetch_pr_context.scan_deterministic_risks(comment_only), [])
+        # The same hunk, with the DDL added INSIDE the literal, is still reported.
+        inside_literal = (
+            "diff --git a/alembic/versions/0005_cleanup.py b/alembic/versions/0005_cleanup.py\n"
+            "+++ b/alembic/versions/0005_cleanup.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " op.execute(\n"
+            '     """\n'
+            "+    DROP TABLE old_users;\n"
+            '     """\n'
+            " )\n"
+        )
+        added_inside = fetch_pr_context.scan_deterministic_risks(inside_literal)
+        self.assertEqual(len(added_inside), 1, added_inside)
+        self.assertIn("`DROP TABLE`", added_inside[0])
+
+        # Nit #5: an ATX heading needs a space/tab after its `#` run, so `#not-a-heading` inside a
+        # paragraph cannot flush the buffer mid-code-span — only the real `@docs/real.md` is imported.
+        self.assertEqual(
+            fetch_pr_context._rule_import_refs(
+                "Example: `hide\n#not-a-heading @docs/example.md` and @docs/real.md\n"
+            ),
+            ["docs/real.md"],
+        )
+
+        # Nit #6: `pyproject.toml` is split into real TOML tables, so a `description = """..."""` block
+        # can neither shadow the `[project]` key nor inject a version into it.
+        manifest = (
+            "[project]\n"
+            'name = "demo"\n'
+            'description = """\n'
+            'requires-python = ">=3.6"\n'
+            '"""\n'
+            'requires-python = ">=3.11"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "pyproject.toml").write_text(manifest, encoding="utf-8")
+            versions = fetch_pr_context.detect_stack_versions(tmp)
+        self.assertEqual(versions.get("python"), ">=3.11")
+
+        # Nit #1: a single >4,500-char `.sql` statement is TRUNCATED at `DDL_SCAN_CHARS`, never wiped, so
+        # the `ADD COLUMN … NOT NULL` at the start of the statement is still reported.
+        wide = (
+            "ALTER TABLE events ADD COLUMN plan text NOT NULL, "
+            + ", ".join(f"ADD COLUMN c{i} int DEFAULT 0" for i in range(200))
+            + ";"
+        )
+        self.assertGreater(len(wide), 4500)
+        self.assertGreater(len(wide), fetch_pr_context.DDL_SCAN_CHARS)
+        wide_risks = fetch_pr_context.scan_deterministic_risks(sql_diff("db/0032_wide.sql", [wide]))
+        self.assertEqual(len(wide_risks), 1, wide_risks)
+        self.assertIn("ALTER TABLE … NOT NULL without DEFAULT", wide_risks[0])
+
+    def test_v126_closing_markup_span_and_degenerate_truncation(self):
+        """Round-6 Huggy Nits #8/#10: a cross-line code span never fakes markup, and a degenerate
+        truncation budget keeps the dedup marker AND the verdict line while leaking no `<details>`."""
+        # Nit #8: a CommonMark code span may cross a line break, so `<details>` inside it is rendered text
+        # rather than markup — the fragment needs no synthetic closer.
+        self.assertEqual(post_review._closing_markup("Use `foo\n<details>`"), "")
+        # Control: the very same tag OUTSIDE a span is real markup and must still be closed.
+        self.assertEqual(post_review._closing_markup("Use <details>"), "\n</details>")
+
+        # Nit #10: 6001 open `<details>` blocks exhaust the closer budget, so the degenerate fallback must
+        # keep the dedup marker and the `**Verdict:**` header line instead of returning the marker alone.
+        body = (
+            "<!-- pi-review sha=abc -->\n"
+            "## Review by Huggy\n\n"
+            "**Verdict:** needs changes\n\n" + "<details>\n" * 6001
+        )
+        self.assertGreater(len(body), 60000)
+        degenerate = post_review.truncate_preserving_marker(body, max_chars=60000)
+        self.assertLessEqual(len(degenerate), 60000)
+        self.assertTrue(degenerate.startswith("<!-- pi-review sha=abc -->\n"), degenerate)
+        self.assertIn("**Verdict:** needs changes", degenerate)
+        self.assertNotIn("<details>", degenerate)
+        self.assertTrue(degenerate.endswith(post_review.TRUNCATION_NOTE), degenerate)
 
 
 if __name__ == "__main__":

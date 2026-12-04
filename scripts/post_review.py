@@ -224,6 +224,21 @@ def _closing_markup(clipped: str) -> str:
     # that quotes `` `<details>` `` inside a fenced sample must not produce phantom closers.
     open_details = 0
     open_fence: tuple[str, int] | None = None
+    para: list[str] = []
+
+    def flush_para() -> None:
+        """Count `<details>` tags in one buffered paragraph of consecutive non-fence, non-blank lines."""
+        nonlocal open_details
+        if not para:
+            return
+        text = "\n".join(para)
+        para.clear()
+        # A CommonMark code span may legally cross line breaks, so complete spans are stripped per
+        # paragraph (not per line): "Use `foo\n<details>`" across two lines must never look like a real
+        # `</details>` to this counter.
+        plain = re.sub(r"(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)", "", text)
+        open_details += len(DETAILS_OPEN_RE.findall(plain)) - len(DETAILS_CLOSE_RE.findall(plain))
+
     for line in clipped.splitlines():
         m = FENCE_LINE_RE.match(line)
         if open_fence is not None:
@@ -238,12 +253,43 @@ def _closing_markup(clipped: str) -> str:
         if m:
             run, info = m.group(2), m.group(3)
             if not (run[0] == "`" and "`" in info):
+                flush_para()
                 open_fence = (run[0], len(run))
                 continue
-        plain = re.sub(r"(`+)[^`]*?\1", "", line)
-        open_details += len(DETAILS_OPEN_RE.findall(plain)) - len(DETAILS_CLOSE_RE.findall(plain))
+        if not line.strip():
+            # A blank line ends the paragraph: an unclosed span never survives a paragraph break.
+            flush_para()
+            continue
+        para.append(line)
+    flush_para()
     open_details = max(0, open_details)
     return closer + "\n</details>" * open_details
+
+
+def _safe_header_prefix(rest: str, limit: int) -> str:
+    """Return the leading plain header lines of `rest` that fit within `limit` characters.
+
+    Stops before the first `<details>` tag or fence line (either would need synthetic closing markup) and
+    is hard-bounded by `limit`, so a leading `**Verdict:** …` line survives even a pathological budget
+    that thousands of open `<details>` blocks would otherwise consume. Blank lines inside the header
+    block are kept — the standard `## Review by Huggy` layout separates the verdict from the heading with
+    one, and stopping at it would drop the very line this helper exists to preserve — while leading blank
+    lines are skipped.
+    """
+    if limit <= 0:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for line in rest.splitlines(keepends=True):
+        if FENCE_LINE_RE.match(line.rstrip("\r\n")) or "<details" in line.lower():
+            break
+        if not line.strip() and not kept:
+            continue  # leading blank lines are never header content
+        if used + len(line) > limit:
+            break
+        kept.append(line)
+        used += len(line)
+    return "".join(kept)
 
 
 def truncate_preserving_marker(body: str, max_chars: int = 60000) -> str:
@@ -276,14 +322,15 @@ def truncate_preserving_marker(body: str, max_chars: int = 60000) -> str:
             break
         keep = new_keep
     if keep <= 0:
-        # Degenerate budget: truncating `body` directly would leak the raw (unclosed `<details>`, live
-        # ```suggestion) markup from `rest`, so fall back to the marker + note only.
-        return (head + TRUNCATION_NOTE)[:max_chars]
+        # Degenerate budget (pathological thousands of open `<details>` exceeding it): truncating `body`
+        # directly would leak raw (unclosed `<details>`, live ```suggestion) markup from `rest`, so keep
+        # only the marker, the plain header lines that fit, and the note.
+        return head + _safe_header_prefix(rest, budget - len(TRUNCATION_NOTE)) + TRUNCATION_NOTE
     clipped = _disarm_unclosed_suggestion(rest[:keep])
     closer = _closing_markup(clipped)
     result = head + clipped + closer + TRUNCATION_NOTE
-    if len(result) > max_chars:  # defensive: keep the hard cap even for adversarial markup
-        return (head + clipped)[: budget - len(TRUNCATION_NOTE)] + TRUNCATION_NOTE
+    if len(result) > max_chars:  # defensive: keep the hard cap without ever clipping `head`
+        return head + TRUNCATION_NOTE
     return result
 
 

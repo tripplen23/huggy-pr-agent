@@ -322,17 +322,21 @@ runs:
           exit "$rc"
         }
         trap cleanup_hints EXIT
-        # Tracked `HEAD` files are exported into a disposable `src/` child of a fresh `mktemp -d`. Unlike
-        # `cp -a .` this NEVER carries `.git` or untracked/ignored runner files (e.g. a persistent
-        # self-hosted runner's `.env`) into the lint workspace, and `pipefail` fails the staging when
-        # either `git archive` OR `tar` fails. The caller's `$GITHUB_WORKSPACE` is never touched at all.
+        # Tracked `HEAD` files are exported into a disposable `src/` child of a fresh `mktemp -d` through a
+        # THROWAWAY index (`GIT_INDEX_FILE`), never `git archive`: `git archive` honours the untrusted PR
+        # tree's `.gitattributes` `export-ignore`/`export-subst`, which could silently strip files from the
+        # lint export. This never carries `.git` or untracked/ignored runner files (e.g. a persistent
+        # self-hosted runner's `.env`) into the lint workspace, needs no `tar`, and the caller's
+        # `$GITHUB_WORKSPACE` (including its real `.git/index`) is never touched at all.
         stage_tracked_checkout() {
           lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || { lint_ws=""; return 1; }
           mkdir -p "$lint_ws/src" || return 1
-          git archive --format=tar HEAD | tar -x -C "$lint_ws/src"
+          GIT_INDEX_FILE="$lint_ws/.idx" git read-tree HEAD || return 1
+          GIT_INDEX_FILE="$lint_ws/.idx" git -c core.quotePath=false checkout-index -a -f --prefix="$lint_ws/src/" || return 1
+          rm -f "$lint_ws/.idx"
         }
         # Optional hint collection NEVER aborts the review: a full `/tmp`, a failing `mktemp`/
-        # `git archive`, or a non-zero `--collect-hints` degrades to an empty hints file and the review
+        # `git read-tree`, or a non-zero `--collect-hints` degrades to an empty hints file and the review
         # runs hint-free. Both branches run the collector inside the disposable export, so uncommitted or
         # caller-prepared files in `$GITHUB_WORKSPACE` are preserved without any `git checkout -- .` /
         # `git clean` step.
@@ -657,13 +661,17 @@ runs:
           exit "$rc"
         }
         trap cleanup_hints EXIT
-        # Same disposable tracked-`HEAD` export as the `pull_request` flow: `git archive` never carries
-        # `.git` or untracked/ignored runner files, and `pipefail` fails the staging when `git archive`
-        # OR `tar` fails. `$GITHUB_WORKSPACE` is left completely untouched.
+        # Same disposable tracked-`HEAD` export as the `pull_request` flow: a throwaway index
+        # (`GIT_INDEX_FILE`) + `git read-tree HEAD` + `git checkout-index`, never `git archive` (whose
+        # `export-ignore`/`export-subst` .gitattributes handling comes from the untrusted PR tree). That
+        # never carries `.git` or untracked/ignored runner files, needs no `tar`, and leaves
+        # `$GITHUB_WORKSPACE` completely untouched.
         stage_tracked_checkout() {
           lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || { lint_ws=""; return 1; }
           mkdir -p "$lint_ws/src" || return 1
-          git archive --format=tar HEAD | tar -x -C "$lint_ws/src"
+          GIT_INDEX_FILE="$lint_ws/.idx" git read-tree HEAD || return 1
+          GIT_INDEX_FILE="$lint_ws/.idx" git -c core.quotePath=false checkout-index -a -f --prefix="$lint_ws/src/" || return 1
+          rm -f "$lint_ws/.idx"
         }
         if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
           sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true

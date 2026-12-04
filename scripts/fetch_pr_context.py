@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import ast
 import base64
-import codecs
 import json
 import os
 import posixpath
@@ -417,11 +416,13 @@ def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
                 if node_version:
                     versions["node"] = node_version
 
-    py_m = re.search(
-        r"(?m)^[ \t]*requires-python[ \t]*=[ \t]*[\"']([^\"']+)",
-        _read_text(os.path.join(worktree_root, "pyproject.toml")),
-    )
-    py_version = safe_version(py_m.group(1)) if py_m else ""
+    # `pyproject.toml` is split into real TOML tables (same string-aware walker as `Cargo.toml`), so a
+    # `description = """... requires-python = ">=3.6" ..."""` block can neither shadow the real
+    # `[project]` key nor inject a version. `[project]` wins; a section-less manifest falls back to a
+    # whole-file scan of the parsed bodies.
+    py_tables = _parse_toml_tables(_read_text(os.path.join(worktree_root, "pyproject.toml")))
+    py_body = py_tables.get("project") or "\n".join(py_tables.values())
+    py_version = _toml_string_key(py_body, re.compile(TOML_STRING_KEY.format(re.escape("requires-python"))))
     if py_version:
         versions["python"] = py_version
 
@@ -572,8 +573,10 @@ RULE_QUOTE_PREFIX_RE = re.compile(r"^ {0,3}> ?")
 # A complete CommonMark backtick code span, matched across line breaks: the opener run and the closer run
 # must have the same length and neither run may touch another backtick (`` `a``b` `` is not a span).
 RULE_INLINE_CODE_SPAN_RE = re.compile(r"(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)")
-# An ATX heading (`# Title`, indent <= 3) ends the paragraph above it.
-RULE_HEADING_RE = re.compile(r"^ {0,3}#")
+# An ATX heading (`# Title`, indent <= 3, 1-6 `#` followed by a space/tab or end of line) ends the
+# paragraph above it. CommonMark requires that separator, so `#not-a-heading` is ordinary text and can
+# never flush the paragraph buffer mid-code-span.
+RULE_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 
 
 def _peel_n_quotes(line: str, levels: int) -> str:
@@ -945,6 +948,54 @@ def is_ignored_path(path: str, extra_generated_globs: list | None = None) -> boo
     return False
 
 
+_C_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{1,3})")
+_GIT_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+}
+
+
+def unquote_git_path(raw: str) -> str:
+    """Decode a git C-style quoted path (`"b/src/A \\342\\200\\224 B.py"`) with the standard library only.
+
+    `git diff` wraps any path holding non-ASCII or special characters in double quotes and escapes each
+    non-printable **byte** as octal, so the escapes must be decoded byte-wise (they are UTF-8 sequences,
+    not code points) before the path can be matched against repo-relative paths.
+    """
+    text = (raw or "").strip()
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return text
+    body = text[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8", "surrogateescape"))
+            i += 1
+            continue
+        if i + 1 >= len(body):
+            out.extend(b"\\")
+            break
+        nxt = body[i + 1]
+        if nxt in "01234567":
+            m = _C_OCTAL_ESCAPE_RE.match(body, i)
+            if m:
+                out.append(int(m.group(1), 8) & 0xFF)
+                i = m.end()
+                continue
+        out.extend(_GIT_C_ESCAPES.get(nxt, nxt).encode("utf-8", "surrogateescape"))
+        i += 2
+    return out.decode("utf-8", "surrogateescape")
+
+
 def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | None = None) -> list[dict]:
     """Parse `git -c core.quotePath=false diff` into per-file dicts with `L<num>` line prefixes."""
     files: list[dict] = []
@@ -983,9 +1034,7 @@ def parse_annotated_files(diff_text: str, extra_generated_globs: list[str] | Non
         elif line.startswith("--- ") and not in_hunk:
             file_buf.append(line)
         elif line.startswith("+++ ") and not in_hunk:
-            p = line[4:].split("\t", 1)[0]
-            if p.startswith('"') and p.endswith('"'):
-                p = codecs.escape_decode(p[1:-1].encode("utf-8"))[0].decode("utf-8", errors="replace")
+            p = unquote_git_path(line[4:].split("\t", 1)[0])
             if p.startswith("b/"):
                 cur_path = p[2:]
                 skip_file = is_ignored_path(cur_path, extra_generated_globs)
@@ -1042,53 +1091,6 @@ def language_micro_rules(paths: list[str], worktree_root: str = ".") -> list[str
 
 
 HUNK_NEW_LINE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-
-_C_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{1,3})")
-_GIT_C_ESCAPES = {
-    "a": "\a",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-    "v": "\v",
-    "\\": "\\",
-    '"': '"',
-}
-
-
-def unquote_git_path(raw: str) -> str:
-    """Decode a git C-style quoted path (`"b/src/A \\342\\200\\224 B.py"`) with the standard library only.
-
-    `git diff` wraps any path holding non-ASCII or special characters in double quotes and escapes each
-    non-printable **byte** as octal, so the escapes must be decoded byte-wise (they are UTF-8 sequences,
-    not code points) before the path can be matched against repo-relative paths.
-    """
-    text = (raw or "").strip()
-    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
-        return text
-    body = text[1:-1]
-    out = bytearray()
-    i = 0
-    while i < len(body):
-        ch = body[i]
-        if ch != "\\":
-            out.extend(ch.encode("utf-8", "surrogateescape"))
-            i += 1
-            continue
-        if i + 1 >= len(body):
-            out.extend(b"\\")
-            break
-        nxt = body[i + 1]
-        if nxt in "01234567":
-            m = _C_OCTAL_ESCAPE_RE.match(body, i)
-            if m:
-                out.append(int(m.group(1), 8) & 0xFF)
-                i = m.end()
-                continue
-        out.extend(_GIT_C_ESCAPES.get(nxt, nxt).encode("utf-8", "surrogateescape"))
-        i += 2
-    return out.decode("utf-8", "surrogateescape")
 
 
 def _strip_diff_side_prefix(raw_header_path: str, prefix: str) -> str:
@@ -1336,10 +1338,13 @@ def _split_top_level_actions(text: str) -> list[str]:
 
 
 def _strip_sql_comments(sql: str) -> str:
-    """Replace `-- ...` and `/* ... */` comments that sit outside `'...'` / `"..."` with spaces.
+    """Replace `-- ...` / `/* ... */` comments and mask `'...'` literals with spaces.
 
-    Quote-aware so a `'-- not a comment'` literal and an escaped `''` / `""` quote survive intact, and
-    character-for-character in length so the offsets of the remaining text are unchanged.
+    Quote-aware so a `'-- not a comment'` literal and an escaped `''` / `""` quote are still recognised
+    as quoted text, and character-for-character in length so the offsets of the remaining text are
+    unchanged. `'...'` string *values* are masked to spaces (their quotes kept, newlines preserved), so a
+    row such as `INSERT INTO ddl_audit (sql) VALUES ('TRUNCATE TABLE events')` can neither create nor
+    excuse a DDL hit, while `"..."` identifiers stay intact (`"a,b"` is still one token).
     """
     out: list[str] = []
     quote = ""
@@ -1348,13 +1353,20 @@ def _strip_sql_comments(sql: str) -> str:
     while idx < end:
         ch = sql[idx]
         if quote:
-            out.append(ch)
             if ch == quote:
+                # The closing quote (and both halves of an escaped `''` / `""`) is kept verbatim.
+                out.append(ch)
                 if idx + 1 < end and sql[idx + 1] == quote:
                     out.append(quote)
                     idx += 2
                     continue
                 quote = ""
+                idx += 1
+                continue
+            if quote == '"':
+                out.append(ch)  # double-quoted identifiers are kept whole for the DDL probes
+            else:
+                out.append("\n" if ch == "\n" else " ")  # mask the `'...'` literal body
             idx += 1
             continue
         if ch in ("'", '"'):
@@ -1533,16 +1545,17 @@ def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) ->
         segments = text.split(";")
         for idx, segment in enumerate(segments):
             if segment.strip():
-                buf.append(segment)
-                size += len(segment)
                 if added:
                     stmt_has_add = True
+                # Only the first `DDL_SCAN_CHARS` characters are buffered, but a wide statement is never
+                # wiped mid-flight: dropping `buf` here would lose every `ADD ... NOT NULL` action that
+                # follows a long column list and silently excuse `NOT NULL without DEFAULT`.
+                if size < DDL_SCAN_CHARS:
+                    keep = segment[: DDL_SCAN_CHARS - size]
+                    buf.append(keep)
+                    size += len(keep)
             if idx < len(segments) - 1:
                 _flush()
-            elif size > DDL_SCAN_CHARS:
-                buf = []
-                size = 0
-                stmt_has_add = False
     _flush()
     return hits
 
@@ -1573,10 +1586,14 @@ def _scan_multiline_sql_string_ddl(
             for match in SQL_STRING_CALL_RE.finditer(text):
                 if "\n" not in match.group(0):
                     continue  # single-line calls are already covered line by line
-                start, stop = match.span()
+                # Gate on the SQL string literal itself, not on the whole call: a pre-existing
+                # `op.execute("""DROP TABLE old_users;""")` whose only `+` line is a `# comment` outside
+                # the literal must stay silent, while `"DROP TABLE t"` on an added line still overlaps.
+                group_idx = next((gi for gi in range(1, 5) if match.group(gi) is not None), 0)
+                start, stop = match.span(group_idx) if group_idx else match.span()
                 if not any(start < span_end and stop > span_start for span_start, span_end in added_spans):
-                    continue  # purely pre-existing context: this hunk never touched the call
-                payload = next((group for group in match.groups() if group), "")
+                    continue  # purely pre-existing context: this hunk never touched the SQL payload
+                payload = match.group(group_idx) if group_idx else ""
                 hit = _sql_ddl_hit(payload, sql_file=False)
                 if hit:
                     bucket = hits.setdefault(cur_path, [])

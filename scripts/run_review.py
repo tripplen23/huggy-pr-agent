@@ -1727,7 +1727,13 @@ def main() -> int:
 
     def run_judge_verification(
         cands: list[dict], deadline_mono: float, security_attention: bool = False
-    ) -> tuple[list[dict], bool]:
+    ) -> tuple[list[dict], bool, bool]:
+        """Return `(filtered, judge_failed, judge_partial)`.
+
+        `judge_failed` is reserved for a TOTAL Judge failure (zero usable decisions, so `--phase judge`
+        exits `1`); partial coverage (some candidates decided, some not) keeps `judge_failed=False` so the
+        step succeeds while `judge_partial=True` marks the published review as partial coverage.
+        """
         judge_prompt = read_text_file(judge_prompt_path)
         cand_paths = list(dict.fromkeys(c["path"] for c in cands))
         judge_rules = fetch_pr_context.collect_scoped_rules(cand_paths) or scoped_rules_md
@@ -1773,14 +1779,21 @@ def main() -> int:
             # fully validated decision row (same validator `apply_judge_decisions` uses) marks the run partial.
             valid_by_idx = parse_validated_judge_decisions(decisions, len(cands))
             missing_any = any(idx not in valid_by_idx for idx in range(len(cands)))
-            before_n = len(cands)
-            filtered = apply_judge_decisions(cands, decisions)
-            print(f"[judge] Kept {len(filtered)}/{before_n} findings.")
-            if missing_any:
-                undecided = sum(1 for idx in range(len(cands)) if idx not in valid_by_idx)
-                print(f"[judge] {undecided} candidate(s) had no Judge decision; marking partial coverage.")
-            return filtered, missing_any
-        return cands, True
+            if len(valid_by_idx) > 0:
+                before_n = len(cands)
+                filtered = apply_judge_decisions(cands, decisions)
+                print(f"[judge] Kept {len(filtered)}/{before_n} findings.")
+                if missing_any:
+                    undecided = sum(1 for idx in range(len(cands)) if idx not in valid_by_idx)
+                    print(f"[judge] {undecided} candidate(s) had no Judge decision; marking partial coverage.")
+                # At least one candidate was verified: the pass is usable, so `--phase judge` exits `0`
+                # while `judge_partial` still surfaces the reduced coverage in the verdict/notes/JSON.
+                return filtered, False, missing_any
+            if cands:
+                # The Judge answered but not a single decision row validated: total failure.
+                return apply_judge_decisions(cands, decisions), True, True
+            return cands, False, False
+        return (apply_judge_decisions(cands, decisions) if decisions else cands), True, True
 
     review_out_path = os.path.join(temp, "review.md")
 
@@ -1791,6 +1804,7 @@ def main() -> int:
         if not stage.get("judge_pending"):
             return 0
         all_candidates = stage.get("all_candidates") or []
+        judge_partial = False
         max_effort = int(stage.get("max_effort") or 1)
         any_sec = bool(stage.get("any_sec"))
         pr_desc = stage.get("pr_desc")
@@ -1800,10 +1814,10 @@ def main() -> int:
         deadline = time.monotonic() + max(60, int(stage.get("remaining_sec") or 240))
         judge_failed = False
         if judge_enabled and all_candidates and os.path.isfile(judge_prompt_path):
-            all_candidates, judge_failed = run_judge_verification(
+            all_candidates, judge_failed, judge_partial = run_judge_verification(
                 all_candidates, deadline, security_attention=any_sec
             )
-        if judge_failed:
+        if judge_failed or judge_partial:
             # Unverified finder candidates are partial coverage, not a clean full-coverage review:
             # say so in the verdict/notes so `post_review.py` refuses to auto-resolve open threads.
             has_partial = True
@@ -2047,7 +2061,9 @@ def main() -> int:
                     extra_notes=notes,
                     pr_description=pr_desc,
                     max_findings=max_findings,
-                    has_partial_failure=has_partial,
+                    # These candidates have not run through the Judge yet, so the provisional artifact is
+                    # always partial coverage regardless of the find-wave state.
+                    has_partial_failure=True,
                 ),
                 api_key,
             )
@@ -2058,7 +2074,9 @@ def main() -> int:
                 all_candidates,
                 max_effort,
                 any_sec,
-                has_partial,
+                # Same reasoning as the provisional markdown above: no candidate has been through the
+                # Judge, so this artifact must never claim full coverage.
+                True,
                 max_findings=max_findings,
                 api_key=api_key,
             )
@@ -2070,10 +2088,10 @@ def main() -> int:
         if dry_run_inline:
             # `--dry-run` runs find + judge inline, so the find wave must not eat the Judge budget.
             judge_deadline = max(deadline, time.monotonic() + 240)
-        all_candidates, judge_failed_all = run_judge_verification(
+        all_candidates, judge_failed_all, judge_partial_all = run_judge_verification(
             all_candidates, judge_deadline, security_attention=any_sec
         )
-        if judge_failed_all:
+        if judge_failed_all or judge_partial_all:
             notes.append(
                 "> ⚠️ **Judge pass interrupted (partial coverage):** "
                 "publishing unverified finder candidates."
