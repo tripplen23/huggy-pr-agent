@@ -225,7 +225,6 @@ def safe_version(value: object) -> str:
 # TOML `key = "value"` probes are anchored to the start of an *active* line, so a commented-out
 # `# edition = "2018"` or `# requires-python = ">=3.6"` can never shadow the real key below it.
 TOML_STRING_KEY = r"(?m)^[ \t]*{}[ \t]*=[ \t]*[\"']([^\"']+)"
-TOML_SECTION_HEADER_RE = re.compile(r"(?m)^[ \t]*\[([^\]\r\n]+)\][ \t]*$")
 
 
 def _toml_string_key(text: str, pattern: re.Pattern[str]) -> str:
@@ -237,21 +236,118 @@ def _toml_string_key(text: str, pattern: re.Pattern[str]) -> str:
     return ""
 
 
-def _toml_section_body(text: str, name: str) -> str:
-    """Return the body of the `[name]` table in `text` ("" when the section is absent).
+_TOML_ARRAY_HEADER_RE = re.compile(r"^\s*\[\[\s*([^\[\]]+?)\s*\]\]\s*$")
+_TOML_TABLE_HEADER_RE = re.compile(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*$")
 
-    `[package]` and `[workspace.package]` are parsed separately so a member crate that only opts into
-    `edition.workspace = true` can never be resolved from an unrelated table, and vice versa.
-    """
-    if not text:
-        return ""
-    for m in TOML_SECTION_HEADER_RE.finditer(text):
-        if m.group(1).strip().strip('"').strip("'") != name:
+
+def _strip_toml_line_comment(line: str) -> str:
+    """Drop a trailing `# ...` comment that sits outside single-line quotes."""
+    out: list[str] = []
+    quote = ""
+    idx = 0
+    while idx < len(line):
+        ch = line[idx]
+        if quote:
+            if ch == "\\" and quote == '"' and idx + 1 < len(line):
+                out.append(line[idx : idx + 2])
+                idx += 2
+                continue
+            if ch == quote:
+                quote = ""
+            out.append(ch)
+            idx += 1
             continue
-        start = m.end()
-        nxt = TOML_SECTION_HEADER_RE.search(text, start)
-        return text[start : nxt.start() if nxt else len(text)]
-    return ""
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            break
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def _parse_toml_tables(text: str) -> dict[str, str]:
+    '''Split TOML `text` into `{normalized_table_name: body}`, statefully aware of TOML strings.
+
+    Only a line that *begins outside* a multiline string can be a table header or a top-level key, so a
+    `description = """ ... """` block can neither open a table nor leak keys into `[package]`. A trailing
+    `# comment` is stripped outside quotes, so `[package] # crate settings` is still `[package]`, and an
+    array-of-tables header (`[[bin]]`) closes the current table instead of inheriting it.
+    '''
+    bodies: dict[str, list[str]] = {}
+    cur_table = ""
+    multiline = ""  # active multiline string delimiter: '"""' or "'''", else ""
+
+    def _advance_multiline_state(line: str) -> None:
+        """Walk one physical line inside a multiline string and clear `multiline` when it closes."""
+        nonlocal multiline
+        delimiter = multiline
+        idx = 0
+        while idx < len(line):
+            if delimiter == '"""' and line[idx] == "\\":
+                idx += 2  # `\"` never closes a multiline basic string
+                continue
+            if line.startswith(delimiter, idx):
+                multiline = ""
+                return
+            idx += 1
+
+    for raw in (text or "").splitlines():
+        if multiline:
+            # A multiline-string body is data, never TOML structure: mask it so a
+            # `description = """ ... edition = "2015" ... """` block can neither open a table nor shadow
+            # the real `edition` key that follows it (the line-anchored key probe would otherwise read the
+            # quoted sample as the value and resolve the wrong edition).
+            _advance_multiline_state(raw)
+            bodies.setdefault(cur_table, []).append("")
+            continue
+        line = _strip_toml_line_comment(raw)
+        if _TOML_ARRAY_HEADER_RE.match(line):
+            cur_table = ""  # `[[bin]]` is an array of tables, not a member of the previous table
+            continue
+        m_table = _TOML_TABLE_HEADER_RE.match(line)
+        if m_table:
+            cur_table = re.sub(r"\s*\.\s*", ".", m_table.group(1).strip().strip("\"'"))
+            bodies.setdefault(cur_table, [])
+            continue
+        # Track a multiline string opened on this line (a single-line `"x"` / `'x'` never spans lines).
+        quote = ""
+        idx = 0
+        while idx < len(line):
+            ch = line[idx]
+            if quote:
+                if ch == "\\" and quote == '"' and idx + 1 < len(line):
+                    idx += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+                idx += 1
+                continue
+            if ch == '"':
+                if line.startswith(_TRIPLE_DQ, idx):
+                    closing = line.find(_TRIPLE_DQ, idx + 3)
+                    if closing < 0:
+                        multiline = _TRIPLE_DQ
+                        break
+                    idx = closing + 3
+                else:
+                    quote = '"'
+                    idx += 1
+                continue
+            if ch == "'":
+                if line.startswith(_TRIPLE_SQ, idx):
+                    closing = line.find(_TRIPLE_SQ, idx + 3)
+                    if closing < 0:
+                        multiline = _TRIPLE_SQ
+                        break
+                    idx = closing + 3
+                else:
+                    quote = "'"
+                    idx += 1
+                continue
+            idx += 1
+        bodies.setdefault(cur_table, []).append(raw)
+    return {name: "\n".join(lines) for name, lines in bodies.items()}
 
 
 def _resolve_cargo_key(cargo_text: str, pkg_body: str, ws_body: str, key: str) -> str:
@@ -327,8 +423,9 @@ def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
     # line before `rust-version = "1.82"` never drops the compiler constraint. `[package]` is read before
     # `[workspace.package]`, so `edition.workspace = true` inherits the real value instead of resolving to
     # the literal `true` (which `safe_version` would reject as a non-version).
-    cargo_pkg = _toml_section_body(cargo, "package")
-    cargo_ws = _toml_section_body(cargo, "workspace.package")
+    cargo_tables = _parse_toml_tables(cargo)
+    cargo_pkg = cargo_tables.get("package", "")
+    cargo_ws = cargo_tables.get("workspace.package", "")
     rust_version = _resolve_cargo_key(cargo, cargo_pkg, cargo_ws, "rust-version")
     if rust_version:
         versions["rust"] = rust_version
@@ -463,31 +560,52 @@ RULE_IMPORT_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9_./-]+\.(?:md|mdc|txt))\b
 # its info string.
 RULE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 RULE_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+# One optional blockquote marker (`> ` with up to 3 leading spaces), peeled per nesting level.
+RULE_QUOTE_PREFIX_RE = re.compile(r"^ {0,3}> ?")
+RULE_INLINE_CODE_RE = re.compile(r"(`+)[^`]*?\1")
 
 
 def _rule_import_refs(text: str) -> list[str]:
-    """Return `@path/*.md` reference targets found outside fenced code blocks.
+    """Return `@path/*.md` reference targets found outside fenced and indented code blocks.
 
-    The open fence keeps its character and length, so a ``` run nested inside a ````-delimited block can
-    neither close the block nor re-enable `@path` imports, and 4-space-indented backticks are plain text.
+    The open fence keeps its character, length, and blockquote depth, so a ``` run nested inside a
+    ````-delimited block can neither close the block nor re-enable `@path` imports, a blockquoted fence
+    only closes inside the same quote depth, 4-space-indented backticks are plain text, and `@path`
+    inside an inline backtick span or an invalid backtick fence (backtick in the info string) is code.
     """
     refs: list[str] = []
-    open_fence: tuple[str, int] | None = None
+    open_fence: tuple[str, int, int] | None = None  # (fence_char, fence_len, blockquote_depth)
     for ln in (text or "").splitlines():
+        stripped_ln = ln
+        quote_depth = 0
+        while True:
+            m_quote = RULE_QUOTE_PREFIX_RE.match(stripped_ln)
+            if not m_quote:
+                break
+            stripped_ln = stripped_ln[m_quote.end() :]
+            quote_depth += 1
         if open_fence is not None:
-            m_close = RULE_FENCE_CLOSE_RE.match(ln)
-            if m_close:
-                marker = m_close.group(1)
-                if marker[0] == open_fence[0] and len(marker) >= open_fence[1]:
-                    open_fence = None
-            continue
-        m_open = RULE_FENCE_OPEN_RE.match(ln)
+            if quote_depth < open_fence[2]:
+                # The blockquote ended lazily, so the fenced block it contained ends with it.
+                open_fence = None
+            else:
+                m_close = RULE_FENCE_CLOSE_RE.match(stripped_ln)
+                if m_close:
+                    marker = m_close.group(1)
+                    if marker[0] == open_fence[0] and len(marker) >= open_fence[1]:
+                        open_fence = None
+                continue
+        if stripped_ln.startswith(("    ", "\t")):
+            continue  # 4-space / tab indented code block
+        m_open = RULE_FENCE_OPEN_RE.match(stripped_ln)
         if m_open:
             marker = m_open.group(1)
             if marker[0] != "`" or "`" not in m_open.group(2):
-                open_fence = (marker[0], len(marker))
-            continue
-        refs.extend(RULE_IMPORT_RE.findall(ln))
+                open_fence = (marker[0], len(marker), quote_depth)
+                continue
+            # Backtick in the info string is not a fence opener: fall through so a real `@path` outside
+            # inline code on this same line is still scanned.
+        refs.extend(RULE_IMPORT_RE.findall(RULE_INLINE_CODE_RE.sub(" ", stripped_ln)))
     return refs
 
 
@@ -993,12 +1111,18 @@ SQL_STRING_CALL_RE = re.compile(
 # Statement-bounded DDL probes: every pattern below is linear, so no `[^;]*`-style chaining (which
 # backtracks quadratically on 100KB minified SQL) can ever run.
 DDL_ALTER_TABLE_RE = re.compile(r"\bALTER\s+TABLE\b", re.I)
+# `ALTER TABLE [IF EXISTS] [ONLY] name` prefix, so per-action splitting starts at the action list.
+DDL_ALTER_TABLE_PREFIX_RE = re.compile(
+    r"^.*?\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[^\s,(]+\s*", re.I
+)
 DDL_ADD_RE = re.compile(r"\bADD\b", re.I)
 DDL_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.I)
 DDL_DEFAULT_RE = re.compile(r"\bDEFAULT\b", re.I)
 DDL_INDEX_RE = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.I)
 DDL_CONCURRENTLY_RE = re.compile(r"\bCONCURRENTLY\b", re.I)
 DDL_SCAN_CHARS = 4096
+# Non-`.sql` migration hunks are accumulated whole (a triple-quoted SQL block can be long), with a hard cap.
+SQL_STRING_HUNK_CHARS = 8192
 ENV_FALLBACK_RE = re.compile(
     r"os\.environ\.get\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\s*,"
     r"|os\.getenv\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\s*,"
@@ -1015,10 +1139,14 @@ MIGRATION_PATH_RE = re.compile(
 )
 
 
-def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
-    """Return `(removed, added)` maps of `path -> {symbol: arity}` (arity `-1` for types)."""
-    removed: dict[str, dict[str, int]] = {}
-    added: dict[str, dict[str, int]] = {}
+def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int | None]], dict[str, dict[str, int | None]]]:
+    """Return `(removed, added)` maps of `path -> {symbol: arity}` (arity `-1` for types, `None` unknown).
+
+    A multi-line formatted signature (`def handler(\n    user_id,\n):`) has no arity on its header line, so
+    it records `None` instead of the arity of an accidentally closed `(` in a default value or annotation.
+    """
+    removed: dict[str, dict[str, int | None]] = {}
+    added: dict[str, dict[str, int | None]] = {}
     for path, sign, code in _iter_diff_changes(diff_text):
         bucket = added if sign == "+" else removed
         for pat in (SIG_CALLABLE_RE, SIG_ARROW_RE, SIG_TYPE_RE):
@@ -1028,10 +1156,34 @@ def _sig_maps(diff_text: str) -> tuple[dict[str, dict[str, int]], dict[str, dict
             name = m.group(1)
             if name.startswith("_"):
                 continue
-            arity = -1 if pat is SIG_TYPE_RE else len([p for p in m.group(2).split(",") if p.strip()])
+            if pat is SIG_TYPE_RE:
+                arity: int | None = -1
+            elif code[m.end(2) : m.end(2) + 1] == ")":
+                arity = len([p for p in m.group(2).split(",") if p.strip()])
+            else:
+                arity = None  # parameter list continues on a later line
             bucket.setdefault(path, {})[name] = arity
             break
     return removed, added
+
+
+def _split_top_level_actions(text: str) -> list[str]:
+    """Split a SQL fragment on commas that sit outside parentheses (linear, no backtracking)."""
+    actions: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            actions.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    actions.append("".join(buf))
+    return [action for action in actions if action.strip()]
 
 
 def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
@@ -1049,12 +1201,14 @@ def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
         if destructive:
             return destructive.group(0)
         if DDL_ALTER_TABLE_RE.search(flat):
-            # Checked per `ADD` clause: `ALTER TABLE t ADD COLUMN a int, ADD COLUMN b text NOT NULL`
-            # only needs a `DEFAULT` on the clause that actually adds the `NOT NULL` column.
-            clauses = DDL_ADD_RE.split(flat)[1:]
-            for clause in clauses:
-                if DDL_NOT_NULL_RE.search(clause) and not DDL_DEFAULT_RE.search(clause):
-                    return "ALTER TABLE … NOT NULL without DEFAULT"
+            # Split the *top-level* action list (commas outside parentheses), not the raw `ADD` tokens:
+            # `ALTER TABLE t ADD COLUMN b int NOT NULL, ALTER COLUMN a SET DEFAULT 0;` flags `b`, while
+            # `ADD COLUMN b int NOT NULL DEFAULT 0` stays quiet because the DEFAULT is on that action.
+            actions = _split_top_level_actions(DDL_ALTER_TABLE_PREFIX_RE.sub("", flat, count=1))
+            for action in actions:
+                if DDL_ADD_RE.search(action) and DDL_NOT_NULL_RE.search(action):
+                    if not DDL_DEFAULT_RE.search(action):
+                        return "ALTER TABLE … NOT NULL without DEFAULT"
         index_hit = DDL_INDEX_RE.search(flat)
         if index_hit and not DDL_CONCURRENTLY_RE.search(flat):
             return index_hit.group(0)
@@ -1083,15 +1237,16 @@ def _ddl_statement_hit(code: str, path: str) -> str:
     return ""
 
 
-def _scan_sql_hunk_ddl(diff_text: str) -> dict[str, str]:
-    """Return `{path: hit}` for multi-line `.sql` DDL statements overlapping an added hunk line.
+def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) -> dict[str, list[str]]:
+    """Return `{path: [hit, ...]}` for `.sql` DDL statements overlapping an added hunk line.
 
     Line-at-a-time scanning misses `ALTER TABLE users\n  ADD COLUMN plan text NOT NULL;`, so hunk
     content is accumulated into `;`-terminated statements (bounded by `DDL_SCAN_CHARS`, `--` comments
     skipped). `stmt_has_add` gates the probe: a statement built purely from unchanged context lines is
-    never reported, so a pre-existing lock-prone statement above the diff stays silent.
+    never reported, so a pre-existing lock-prone statement above the diff stays silent. Test fixtures are
+    never schema changes, and `allowed_paths` (the review bundle) keeps out-of-bundle files silent.
     """
-    hits: dict[str, str] = {}
+    hits: dict[str, list[str]] = {}
     cur_path = ""
     in_hunk = False
     buf: list[str] = []
@@ -1100,10 +1255,12 @@ def _scan_sql_hunk_ddl(diff_text: str) -> dict[str, str]:
 
     def _flush() -> None:
         nonlocal buf, size, stmt_has_add
-        if stmt_has_add and cur_path and cur_path not in hits:
+        if stmt_has_add and cur_path:
             hit = _sql_ddl_hit("\n".join(buf), sql_file=True)
             if hit:
-                hits[cur_path] = hit
+                bucket = hits.setdefault(cur_path, [])
+                if hit not in bucket:
+                    bucket.append(hit)
         buf = []
         size = 0
         stmt_has_add = False
@@ -1119,7 +1276,14 @@ def _scan_sql_hunk_ddl(diff_text: str) -> dict[str, str]:
                 continue
             if raw.startswith("+++ "):
                 new_p = _strip_diff_side_prefix(raw[4:], "b/")
-                cur_path = new_p if new_p.lower().endswith(".sql") and not is_ignored_path(new_p) else ""
+                cur_path = (
+                    new_p
+                    if new_p.lower().endswith(".sql")
+                    and not is_ignored_path(new_p)
+                    and not _is_test_path(new_p)
+                    and (allowed_paths is None or new_p in allowed_paths)
+                    else ""
+                )
                 continue
             if HUNK_NEW_LINE_RE.match(raw):
                 in_hunk = True
@@ -1150,18 +1314,106 @@ def _scan_sql_hunk_ddl(diff_text: str) -> dict[str, str]:
     return hits
 
 
-def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
-    """0-token heuristic scan for caller-visible breakage: signature drift, lock-prone DDL, dropped env defaults."""
+def _scan_multiline_sql_string_ddl(
+    diff_text: str, allowed_paths: set[str] | None = None
+) -> dict[str, list[str]]:
+    '''Return `{path: [hit, ...]}` for multi-line SQL strings in non-`.sql` migration hunks.
+
+    A triple-quoted `op.execute(...)` block spanning several lines is invisible to the line-at-a-time pass,
+    so whole hunks of `MIGRATION_PATH_RE` files that are not `.sql` are accumulated (bounded by
+    `SQL_STRING_HUNK_CHARS`) and re-scanned with `SQL_STRING_CALL_RE` once the hunk has an added line.
+    '''
+    hits: dict[str, list[str]] = {}
+    cur_path = ""
+    in_hunk = False
+    buf: list[str] = []
+    size = 0
+    hunk_has_add = False
+
+    def _flush() -> None:
+        nonlocal buf, size, hunk_has_add
+        if hunk_has_add and cur_path:
+            text = "\n".join(buf)
+            for match in SQL_STRING_CALL_RE.finditer(text):
+                payload = next((group for group in match.groups() if group), "")
+                if "\n" not in payload:
+                    continue  # single-line payloads are already covered line by line
+                hit = _sql_ddl_hit(payload, sql_file=False)
+                if hit:
+                    bucket = hits.setdefault(cur_path, [])
+                    if hit not in bucket:
+                        bucket.append(hit)
+        buf = []
+        size = 0
+        hunk_has_add = False
+
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("diff --git "):
+            _flush()
+            cur_path = ""
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if raw.startswith("--- "):
+                continue
+            if raw.startswith("+++ "):
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = (
+                    new_p
+                    if not new_p.lower().endswith(".sql")
+                    and bool(MIGRATION_PATH_RE.search(new_p))
+                    and not is_ignored_path(new_p)
+                    and not _is_test_path(new_p)
+                    and (allowed_paths is None or new_p in allowed_paths)
+                    else ""
+                )
+                continue
+            if HUNK_NEW_LINE_RE.match(raw):
+                in_hunk = True
+            continue
+        if raw.startswith("@@"):
+            _flush()
+            continue
+        if raw[:1] not in ("+", " "):
+            continue
+        if raw.startswith("+"):
+            hunk_has_add = True
+        if cur_path and size <= SQL_STRING_HUNK_CHARS:
+            buf.append(raw[1:])
+            size += len(raw) - 1
+    _flush()
+    return hits
+
+
+def scan_deterministic_risks(
+    diff_text: str, max_items: int = 10, allowed_paths: set[str] | None = None
+) -> list[str]:
+    """0-token heuristic scan for caller-visible breakage: signature drift, lock-prone DDL, dropped env defaults.
+
+    `allowed_paths` scopes the scan to the files actually under review, so a risk signal from an out-of-bundle
+    file is never raised against a bundle that does not own it.
+    """
     if not diff_text:
         return []
+
+    def _allowed(path: str) -> bool:
+        return allowed_paths is None or path in allowed_paths
+
     risks: list[str] = []
     removed, added = _sig_maps(diff_text)
     for path, syms in removed.items():
+        if not _allowed(path):
+            continue
         new_syms = added.get(path, {})
         for sym, arity in syms.items():
-            if sym in new_syms and (arity < 0 or new_syms[sym] == arity):
-                continue
-            verb = "removed" if sym not in new_syms else "changed parameters"
+            new_arity = new_syms.get(sym)
+            if sym in new_syms:
+                # A multi-line formatted signature (arity `None`) is never diffed by count.
+                if arity is None or new_arity is None or arity == new_arity:
+                    continue
+                verb = "changed parameters"
+            else:
+                verb = "removed"
             risks.append(
                 f"- `{path}`: public signature `{sym}` was {verb} — verify all external callers and tests."
             )
@@ -1172,6 +1424,8 @@ def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
     kept_env: dict[str, set[str]] = {}
     ddl_paths: set[str] = set()
     for path, sign, code in _iter_diff_changes(diff_text):
+        if not _allowed(path):
+            continue
         m = ENV_FALLBACK_RE.search(code)
         key = next((g for g in (m.groups() if m else ()) if g), "")
         if key and sign == "-":
@@ -1182,7 +1436,9 @@ def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
         if sign != "+":
             continue
         snippet = code[:200].strip().replace("`", "'")
-        ddl_hit = _ddl_statement_hit(code, path)
+        # `.sql` files are handled whole-statement by `_scan_sql_hunk_ddl`: scanning them line by line would
+        # read `CREATE INDEX\n  CONCURRENTLY idx ON t (id);` as a bare `CREATE INDEX` on line 1.
+        ddl_hit = "" if path.lower().endswith(".sql") else _ddl_statement_hit(code, path)
         if ddl_hit:
             ddl_paths.add(path)
             risks.append(
@@ -1192,17 +1448,25 @@ def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
             if len(risks) >= max_items:
                 return risks
 
-    # Multi-line `.sql` statements (`ALTER TABLE users\n  ADD COLUMN …  NOT NULL;`) are invisible to the
-    # line-at-a-time pass above; a path that already reported a statement keeps its single risk entry.
-    for path, ddl_hit in _scan_sql_hunk_ddl(diff_text).items():
+    # Multi-line statements (`ALTER TABLE users\n  ADD COLUMN …  NOT NULL;`) and multi-line `op.execute("""
+    # … """)` payloads are invisible to the line-at-a-time pass above; a path that already reported one
+    # statement keeps its single risk entry.
+    hunk_hits = _scan_sql_hunk_ddl(diff_text, allowed_paths=allowed_paths)
+    for extra_path, extra_hits in _scan_multiline_sql_string_ddl(
+        diff_text, allowed_paths=allowed_paths
+    ).items():
+        bucket = hunk_hits.setdefault(extra_path, [])
+        bucket.extend(hit for hit in extra_hits if hit not in bucket)
+    for path, path_hits in hunk_hits.items():
         if path in ddl_paths:
             continue
-        risks.append(
-            f"- `{path}`: destructive or lock-prone DDL detected (`{ddl_hit[:60]}`) — verify rollout safety "
-            "and idempotency."
-        )
-        if len(risks) >= max_items:
-            return risks
+        for ddl_hit in path_hits:
+            risks.append(
+                f"- `{path}`: destructive or lock-prone DDL detected (`{ddl_hit[:60]}`) — verify rollout safety "
+                "and idempotency."
+            )
+            if len(risks) >= max_items:
+                return risks
 
     for path, keys in removed_env.items():
         for key, snippet in keys.items():
@@ -1217,12 +1481,16 @@ def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
     return risks
 
 
-def detect_diff_aspects(diff_text: str) -> list[str]:
+def detect_diff_aspects(diff_text: str, allowed_paths: set[str] | None = None) -> list[str]:
     """Return aspect-specific micro-checklists implied by the *added* lines of `diff_text`."""
     if not diff_text:
         return []
     aspects: list[str] = []
-    changes = list(_iter_diff_changes(diff_text))
+    changes = [
+        change
+        for change in _iter_diff_changes(diff_text)
+        if allowed_paths is None or change[0] in allowed_paths
+    ]
     if any(ERROR_HANDLING_RE.search(code) for _, sign, code in changes if sign == "+"):
         aspects.append(
             "- **Silent-Failure Audit:** error/fallback handling changed — enumerate the concrete unexpected error "
@@ -1974,7 +2242,17 @@ def format_pr_context(
             symbol_callers.strip(),
         ]
 
-    risk_signals = scan_deterministic_risks(diff_text)
+    # The review bundle is the authoritative scope for mechanical signals: parsed before any risk/aspect scan
+    # so an out-of-bundle file can never raise a signal against a bundle that does not own it.
+    parsed_files = (
+        bundle_files
+        if bundle_files is not None
+        else (parse_annotated_files(diff_text, extra_generated_globs) if diff_text else [])
+    )
+    bundle_path_set = {f["path"] for f in parsed_files}
+    allowed_paths = bundle_path_set if bundle_files is not None else None
+
+    risk_signals = scan_deterministic_risks(diff_text, allowed_paths=allowed_paths)
     if risk_signals:
         out += [
             "",
@@ -2002,7 +2280,7 @@ def format_pr_context(
             git_bugfix_history.strip(),
         ]
 
-    aspects = detect_diff_aspects(diff_text)
+    aspects = detect_diff_aspects(diff_text, allowed_paths=allowed_paths)
     if aspects:
         out += ["", "### Aspect-Specific Audit Checks", "", *aspects]
 
@@ -2010,13 +2288,6 @@ def format_pr_context(
         out += ["", "### Current PR Description", "", body]
     else:
         out += ["", "### Current PR Description", "", "*(empty — no PR description provided yet)*"]
-
-    parsed_files = (
-        bundle_files
-        if bundle_files is not None
-        else (parse_annotated_files(diff_text, extra_generated_globs) if diff_text else [])
-    )
-    bundle_path_set = {f["path"] for f in parsed_files}
 
     if incremental_diff_text and last_reviewed_sha:
         inc_parsed = parse_annotated_files(incremental_diff_text, extra_generated_globs)

@@ -57,13 +57,10 @@ confidence before truncation, so a precisely scored real bug always outranks a m
    only by workloads exceeding the repo's expected load.
 7. **Duplicate, still-fixed resolved thread, or downvoted (`👎`) nitpick:** Repeats
    another candidate (keep the clearest/best anchored one, drop the rest), repeats an
-   issue from `Previously Resolved Threads` that remains fixed (allow concrete reintroduced
-   regressions), or repeats a `Low`/preference item from `Downvoted Minor Suggestions`
-   (never suppress concrete `High`/`Medium` correctness or security defects). A thread
-   labeled `[RESOLVED — code unchanged / dismissed]` was explicitly dismissed: do not
-   re-nag its minor/`Low`/preference repeats **unless this PR introduced a concrete
-   `High`/`Medium` correctness or security defect that is still unfixed in the diff** —
-   reassess those and keep them.
+   issue from `Previously Resolved Threads` / `[RESOLVED]` that remains fixed (allow concrete
+   reintroduced regressions), or repeats a `Low`/preference item already covered by
+   `Downvoted Minor Suggestions` or `Team Review Learnings` (never suppress concrete
+   `High`/`Medium` correctness or security defects).
 8. **Demands for unnecessary abstraction / bloat:** Demands new abstraction layers,
    wrappers, factories, or configuration options where the existing code is already clear,
    minimal, and safe (note: never treat a `shortcut:` comment newly added by the PR itself

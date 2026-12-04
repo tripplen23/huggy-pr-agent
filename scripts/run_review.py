@@ -780,13 +780,21 @@ def parse_validated_judge_decisions(
         raw_conf = item.get("confidence")
         if raw_conf is None or isinstance(raw_conf, bool):
             continue
-        try:
-            val = float(raw_conf)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(val) or not 0.0 <= val <= 100.0:
-            continue
-        conf = int(val)
+        if isinstance(raw_conf, int):
+            # Fast path with NO `float()` call: `float(10**500)` raises `OverflowError`, so a single
+            # oversized Judge row must be range-checked as an int and skipped, never crash the parse.
+            if not 0 <= raw_conf <= 100:
+                continue
+            conf = raw_conf
+        else:
+            try:
+                val = float(raw_conf)
+            except (TypeError, ValueError, OverflowError):
+                # `OverflowError` = a 500-digit int/float string; skip only that row.
+                continue
+            if not math.isfinite(val) or not 0.0 <= val <= 100.0:
+                continue
+            conf = int(val)
         if idx in conflicted:
             continue
         if idx in valid_by_idx and valid_by_idx[idx] != (act, conf):
@@ -925,6 +933,16 @@ def _clamp_excerpt_line(text: str, limit: int = JUDGE_EXCERPT_LINE_CHARS) -> str
     return text[: max(0, limit - 3)] + "..."
 
 
+def _render_excerpt_line(flines: list[str], ln_no: int, marker: str) -> str:
+    """Render one excerpt line (`>>` cited, two-space context) under the per-line character clamp."""
+    return _clamp_excerpt_line(f"{marker} L{ln_no:<5d} {flines[ln_no - 1]}")
+
+
+def _omission_marker(omitted_count: int, path: str) -> str:
+    """Tell the Judge how to inspect a hidden middle instead of guessing what it contains."""
+    return f"  ... [{omitted_count} lines omitted — use read({path!r}, offset=..., limit=...) to inspect] ..."
+
+
 def render_judge_excerpt(flines: list[str], start: int, end: int, path: str) -> str:
     """Render one candidate's ground-truth excerpt inside a hard line and character budget.
 
@@ -939,28 +957,118 @@ def render_judge_excerpt(flines: list[str], start: int, end: int, path: str) -> 
         return ""
     start = max(1, min(int(start), total))
     end = max(start, min(int(end), total))
-    rendered: list[str] = []
     if end - start + 1 <= JUDGE_EXCERPT_MAX_LINES:
         lo, hi = extract_enclosing_excerpt(flines, start, end, max_lines=JUDGE_EXCERPT_MAX_LINES)
-        for ln_no in range(lo, hi + 1):
-            marker = ">>" if start <= ln_no <= end else "  "
-            rendered.append(_clamp_excerpt_line(f"{marker} L{ln_no:<5d} {flines[ln_no - 1]}"))
+        lead_lines = [_render_excerpt_line(flines, ln, "  ") for ln in range(lo, start)]
+        cited_lines = [_render_excerpt_line(flines, ln, ">>") for ln in range(start, end + 1)]
+        trail_lines = [_render_excerpt_line(flines, ln, "  ") for ln in range(end + 1, hi + 1)]
+        # Enclosing context is expendable, the cited lines are not: trim the longer slack side first so a
+        # narrow citation inside a wide enclosing block can never push the cited lines out of the prompt.
+        while (lead_lines or trail_lines) and (
+            len("\n".join([*lead_lines, *cited_lines, *trail_lines])) > JUDGE_EXCERPT_MAX_CHARS
+        ):
+            if trail_lines and (not lead_lines or len(trail_lines) >= len(lead_lines)):
+                trail_lines.pop()
+            else:
+                lead_lines.pop(0)
+        block = "\n".join([*lead_lines, *cited_lines, *trail_lines])
+        if len(block) <= JUDGE_EXCERPT_MAX_CHARS:
+            return block
+        # The cited range ALONE busts the character budget: fall through to the head+marker+tail allocator
+        # below so both `L<start>` and `L<end>` survive instead of losing the tail of the citation.
+    return _render_budgeted_judge_excerpt(flines, start, end, path)
+
+
+def _render_budgeted_judge_excerpt(flines: list[str], start: int, end: int, path: str) -> str:
+    """Show the head and tail of `[start, end]` inside `JUDGE_EXCERPT_MAX_CHARS`, both edges intact.
+
+    A wide (or char-heavy) range cannot be shown whole, so its budget is split evenly between a head pool
+    starting at `start` and a tail pool ending at `end`, with an explicit omission marker describing the
+    gap. Clamped lines are at most `JUDGE_EXCERPT_LINE_CHARS + 11` chars, so even a file of nothing but
+    240-char lines keeps `L<start>`, `L<end>`, and the marker inside `JUDGE_EXCERPT_MAX_CHARS`.
+    """
+    span = end - start + 1
+    if span <= 1:
+        head_end, tail_start = start, end + 1
     else:
-        head_end = min(end, start + JUDGE_EXCERPT_EDGE_LINES - 1)
+        head_end = min(end - 1, start + JUDGE_EXCERPT_EDGE_LINES - 1)
         tail_start = max(head_end + 1, end - JUDGE_EXCERPT_EDGE_LINES + 1)
-        for ln_no in range(start, head_end + 1):
-            rendered.append(_clamp_excerpt_line(f">> L{ln_no:<5d} {flines[ln_no - 1]}"))
-        omitted_count = max(0, tail_start - head_end - 1)
-        rendered.append(
-            f"  ... [{omitted_count} lines omitted — use read({path!r}, offset=..., limit=...) to inspect] ..."
-        )
-        for ln_no in range(tail_start, end + 1):
-            rendered.append(_clamp_excerpt_line(f">> L{ln_no:<5d} {flines[ln_no - 1]}"))
-    block = "\n".join(rendered)
-    if len(block) > JUDGE_EXCERPT_MAX_CHARS:
-        trunc_marker = "\n  ... [excerpt truncated to the Judge budget — use read(...) to inspect] ..."
-        keep = max(0, JUDGE_EXCERPT_MAX_CHARS - len(trunc_marker))
-        block = block[:keep] + trunc_marker
+    head_pool = [(ln, _render_excerpt_line(flines, ln, ">>")) for ln in range(start, head_end + 1)]
+    tail_pool = [(ln, _render_excerpt_line(flines, ln, ">>")) for ln in range(tail_start, end + 1)]
+
+    def _assemble(kept_head: list[tuple[int, str]], kept_tail: list[tuple[int, str]]) -> str:
+        head_line = kept_head[-1][0] if kept_head else start - 1
+        tail_line = kept_tail[0][0] if kept_tail else end + 1
+        omitted_count = max(0, tail_line - head_line - 1)
+        parts = [text for _, text in kept_head]
+        if omitted_count > 0:
+            parts.append(_omission_marker(omitted_count, path))
+        parts.extend(text for _, text in kept_tail)
+        return "\n".join(parts)
+
+    if tail_start <= head_end + 1:
+        # The pools cover `[start, end]` with no gap: ship the whole thing when it fits, marker-free.
+        joined = _assemble(head_pool, tail_pool)
+        if len(joined) <= JUDGE_EXCERPT_MAX_CHARS:
+            return joined
+
+    # Reserve the worst-case marker (largest omitted count = most digits) plus its two line breaks.
+    avail = max(0, JUDGE_EXCERPT_MAX_CHARS - len(_omission_marker(max(0, end - start - 1), path)) - 2)
+    half = avail // 2
+
+    kept_head: list[tuple[int, str]] = []
+    head_used = 0
+    h = 0
+    while h < len(head_pool):
+        cost = len(head_pool[h][1]) + (1 if kept_head else 0)
+        if kept_head and head_used + cost > half:
+            break
+        kept_head.append(head_pool[h])
+        head_used += cost
+        h += 1
+
+    kept_tail_rev: list[tuple[int, str]] = []
+    tail_used = 0
+    t = len(tail_pool) - 1
+    tail_limit = max(0, avail - head_used)
+    while t >= 0:
+        cost = len(tail_pool[t][1]) + (1 if kept_tail_rev else 0)
+        if kept_tail_rev and tail_used + cost > tail_limit:
+            break
+        kept_tail_rev.append(tail_pool[t])
+        tail_used += cost
+        t -= 1
+
+    # Hand unused slack back to the other side so a one-sided pool never wastes half the budget.
+    slack = avail - head_used - tail_used
+    while slack > 0 and h < len(head_pool):
+        cost = len(head_pool[h][1]) + (1 if kept_head else 0)
+        if cost > slack:
+            break
+        kept_head.append(head_pool[h])
+        head_used += cost
+        slack -= cost
+        h += 1
+    while slack > 0 and t >= 0:
+        cost = len(tail_pool[t][1]) + (1 if kept_tail_rev else 0)
+        if cost > slack:
+            break
+        kept_tail_rev.append(tail_pool[t])
+        tail_used += cost
+        slack -= cost
+        t -= 1
+
+    kept_tail = list(reversed(kept_tail_rev))
+    block = _assemble(kept_head, kept_tail)
+    # Defensive only: never drop `L<start>` or `L<end>`, and recompute the omitted count as we trim.
+    while len(block) > JUDGE_EXCERPT_MAX_CHARS and (len(kept_head) > 1 or len(kept_tail) > 1):
+        if len(kept_head) >= len(kept_tail) and len(kept_head) > 1:
+            kept_head.pop()
+        elif len(kept_tail) > 1:
+            kept_tail.pop(0)
+        else:
+            break
+        block = _assemble(kept_head, kept_tail)
     return block
 
 
@@ -1385,6 +1493,7 @@ def collect_diff_static_hints(
                     # every argument is a canonical `/...` path and therefore can never look like a flag.
                     _run(["shellcheck", "-f", "gcc", *sh_abs], 20)
         finally:
+            nobody_cleanup_detail = ""
             if ran_as_nobody:
                 try:
                     proc = runner(
@@ -1394,16 +1503,18 @@ def collect_diff_static_hints(
                         env=safe_env,
                     )
                     if getattr(proc, "returncode", 0) != 0:
-                        sys.stderr.write(
-                            f"[static-hints] cleanup of {isolated_dir} returned {proc.returncode}\n"
-                        )
+                        # EXPECTED under sticky `/tmp`: `nobody` empties the directory, then the trailing
+                        # `rmdir` fails on the `runner`-owned parent. Hold the detail instead of warning
+                        # now — the residual check below is the only thing that knows whether it survived.
+                        nobody_cleanup_detail = f" (nobody cleanup returned {proc.returncode})"
                 except Exception as exc:
-                    sys.stderr.write(f"[static-hints] cleanup of {isolated_dir} failed: {exc}\n")
+                    nobody_cleanup_detail = f" ({exc})"
             # Residual check: `nobody`-owned files can survive the unprivileged rm, so never assume success.
             shutil.rmtree(isolated_dir, ignore_errors=True)
             if os.path.exists(isolated_dir):
                 sys.stderr.write(
-                    f"[static-hints] warning: temporary lint dir {isolated_dir} could not be removed\n"
+                    f"[static-hints] warning: temporary lint dir {isolated_dir} could not be removed"
+                    f"{nobody_cleanup_detail}\n"
                 )
 
     seen: set[tuple[str, int, str]] = set()
@@ -1433,7 +1544,8 @@ def collect_diff_static_hints(
     for hint in hints:
         cost = len(hint) + (1 if out_lines else 0)
         if used + cost > STATIC_HINT_MAX_CHARS:
-            break
+            # Skip this oversized diagnostic but keep scanning: a shorter later one may still fit.
+            continue
         out_lines.append(hint)
         used += cost
     return "\n".join(out_lines)

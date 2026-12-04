@@ -169,8 +169,10 @@ def compute_finding_fingerprint(path: str, rest: str, body_text: str) -> str:
 TRUNCATION_NOTE = "\n\n*(…review summary truncated to fit GitHub comment limit)*"
 # GFM fence: 0-3 leading spaces, >= 3 backticks/tildes, then the info string.
 FENCE_LINE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
-DETAILS_OPEN_RE = re.compile(r"<details\b", re.I)
-DETAILS_CLOSE_RE = re.compile(r"</details>", re.I)
+# The closing `>` is required, so a body cut mid-tag (`<details class="x`) is never counted as an open
+# block that needs a synthetic closer.
+DETAILS_OPEN_RE = re.compile(r"<details(?:\s[^>]*)?>", re.IGNORECASE)
+DETAILS_CLOSE_RE = re.compile(r"</details>", re.IGNORECASE)
 
 
 def _unclosed_fence(clipped: str) -> tuple[int, str, int, str] | None:
@@ -218,7 +220,29 @@ def _closing_markup(clipped: str) -> str:
     fence = _unclosed_fence(clipped)
     if fence:
         closer += f"\n{fence[1] * fence[2]}"
-    open_details = max(0, len(DETAILS_OPEN_RE.findall(clipped)) - len(DETAILS_CLOSE_RE.findall(clipped)))
+    # `<details>` tags are only counted outside code fences and outside inline backtick spans: a finding
+    # that quotes `` `<details>` `` inside a fenced sample must not produce phantom closers.
+    open_details = 0
+    open_fence: tuple[str, int] | None = None
+    for line in clipped.splitlines():
+        m = FENCE_LINE_RE.match(line)
+        if open_fence is not None:
+            if (
+                m
+                and m.group(2)[0] == open_fence[0]
+                and len(m.group(2)) >= open_fence[1]
+                and not m.group(3).strip()
+            ):
+                open_fence = None
+            continue
+        if m:
+            run, info = m.group(2), m.group(3)
+            if not (run[0] == "`" and "`" in info):
+                open_fence = (run[0], len(run))
+                continue
+        plain = re.sub(r"(`+)[^`]*?\1", "", line)
+        open_details += len(DETAILS_OPEN_RE.findall(plain)) - len(DETAILS_CLOSE_RE.findall(plain))
+    open_details = max(0, open_details)
     return closer + "\n</details>" * open_details
 
 

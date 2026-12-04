@@ -190,11 +190,14 @@ runs:
         set -euo pipefail
         # An earlier run may have left `pi-action-pristine` root-owned and read-only (the static-hints
         # step locks it down before handing control to the external lint command), so reset
-        # ownership/write bits before deleting it or this step aborts on a stale directory.
+        # ownership/write bits before deleting it or this step aborts on a stale directory. The staging
+        # copy can be left read-only too (staged from the `a-w` pristine snapshot), so it gets the same
+        # write reset or `rm -rf` fails on it.
         if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
           command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
           chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
         fi
+        chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
         rm -rf "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
         mkdir -p "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
         cp -R "$ACTION_PATH/scripts" "$ACTION_PATH/prompts" "$RUNNER_TEMP/pi-action/"
@@ -250,6 +253,9 @@ runs:
       shell: bash
       env:
         PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
+        # The *name* of the env var holding the model API key (never the key itself), so a custom-named
+        # job-scope credential is still detected as a live credential by `--collect-hints`.
+        PI_API_KEY_ENV: ${{ inputs.api_key_env }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -268,20 +274,24 @@ runs:
           if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
             command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
             chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
-            rm -rf "$RUNNER_TEMP/pi-action"
-            mkdir -p "$RUNNER_TEMP/pi-action"
+            chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
             ap=""
             ws=""
-            [ -n "${ACTION_PATH:-}" ] && [ -d "$ACTION_PATH" ] && ap=$(cd "$ACTION_PATH" 2>/dev/null && pwd -P || true)
-            [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ] && ws=$(cd "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P || true)
+            [ -n "${ACTION_PATH:-}" ] && [ -d "$ACTION_PATH" ] && ap=$(cd "$ACTION_PATH" 2>/dev/null && pwd -P) || true
+            [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ] && ws=$(cd "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P) || true
             is_local_action="yes"
             if [ -n "$ap" ] && [ -d "$ap/scripts" ]; then
               case "$ap/" in
                 "${ws:-/}/"*) is_local_action="yes" ;;
-                *) [ -n "$ws" ] && is_local_action="no" ;;
+                *) if [ -n "$ws" ]; then is_local_action="no"; fi ;;
               esac
             fi
-            if [ "$is_local_action" = "no" ]; then
+            # `set -e` must never abort this trap before `pi-action-pristine`/the staging copy are removed:
+            # a failing `rm -rf`/`mkdir -p` degrades to `restore_failed=1` instead of an early exit.
+            if ! rm -rf "$RUNNER_TEMP/pi-action" || ! mkdir -p "$RUNNER_TEMP/pi-action"; then
+              echo "error: could not recreate \$RUNNER_TEMP/pi-action" >&2
+              restore_failed=1
+            elif [ "$is_local_action" = "no" ]; then
               # An external action source (`uses: org/action@ref`) is the authoritative copy and is never
               # writable by the lint step, so re-stage directly from it.
               cp -R "$ap/scripts" "$ap/prompts" "$RUNNER_TEMP/pi-action/" \
@@ -292,6 +302,8 @@ runs:
               # runs as `nobody`, which cannot write `pi-action-pristine`).
               cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/" \
                 || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from pi-action-pristine" >&2; restore_failed=1; }
+              # The snapshot is `a-w`, so the copies come back read-only and later steps could not rewrite them.
+              chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
             fi
             rm -rf "$RUNNER_TEMP/pi-action-pristine"
           fi
@@ -314,27 +326,37 @@ runs:
           # Stage a throwaway worktree under `/tmp` with `.git` stripped and `o-rwx` (runner=rwX,
           # nobody_grp=rX, other=none) so `nobody` can read it without exposing source to other local
           # users; any staging or collector error falls back to empty hints without aborting review.
+          # The checkout is copied into a private `src/` child so the `0700` mode `mktemp` gave `$lint_ws`
+          # is never overwritten by `.`'s `0755` while the copy is still in progress.
           lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || lint_ws=""
           if [ -z "$lint_ws" ] \
-            || ! cp -a . "$lint_ws/" \
-            || ! rm -rf "$lint_ws/.git" \
-            || ! sudo -n chown -R "$(id -u):$nobody_grp" "$lint_ws" \
-            || ! sudo -n chmod -R u+rwX,g+rX,o-rwx "$lint_ws" \
-            || ! (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
+            || ! mkdir -p "$lint_ws/src" \
+            || ! cp -a . "$lint_ws/src/" \
+            || ! rm -rf "$lint_ws/src/.git" \
+            || ! sudo -n chown "$(id -u):$nobody_grp" "$lint_ws" \
+            || ! sudo -n chmod 0750 "$lint_ws" \
+            || ! sudo -n chown -R "$(id -u):$nobody_grp" "$lint_ws/src" \
+            || ! sudo -n chmod -R u+rwX,g+rX,o-rwx "$lint_ws/src" \
+            || ! (cd "$lint_ws/src" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
           fi
         else
-          # Only the collector call is best-effort; restoring the worktree is NOT. A dirty checkout left
-          # behind by a lint tool fails the step instead of leaking into the review/fix steps.
+          # Only the collector call is best-effort; restoring the worktree is NOT. A dirty checkout the
+          # caller prepared before this step (applied patches, generated files) is preserved: it is only
+          # restored when hint collection itself changed it. Anything a lint tool leaves behind otherwise
+          # fails the step instead of leaking into the review/fix steps.
+          dirty_before=$(git status --porcelain 2>/dev/null || true)
           python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints || {
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
           }
-          git checkout -- . && git clean -ffd -q || {
-            echo "error: could not restore the PR worktree after static hint collection" >&2
-            restore_failed=1
-          }
+          if [ "$(git status --porcelain 2>/dev/null || true)" != "$dirty_before" ]; then
+            git checkout -- . && git clean -ffd -q || {
+              echo "error: could not restore the PR worktree after static hint collection" >&2
+              restore_failed=1
+            }
+          fi
         fi
 
     - name: Run Pi (bundle finders)
@@ -424,7 +446,7 @@ runs:
         if not any(ln.strip().startswith("> ⚠️ **Judge pass interrupted") for ln in header_lines):
             note = "\n> ⚠️ **Judge pass interrupted (partial coverage):** publishing unverified finder candidates from `--phase find`.\n"
             insert_at = 0
-            for i, ln in enumerate(lines):
+            for i, ln in enumerate(header_lines):
                 if ln.startswith("**Effort:**") or ln.startswith("**Verdict:**"):
                     insert_at = i + 1
             lines.insert(insert_at, note)
@@ -483,11 +505,12 @@ runs:
       run: |
         set -euo pipefail
         # Same stale-ownership reset as the `pull_request` flow: an aborted earlier step may have left
-        # `pi-action-pristine` root-owned and read-only.
+        # `pi-action-pristine` root-owned and read-only, and the staging copy read-only as well.
         if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
           command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
           chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
         fi
+        chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
         rm -rf "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
         mkdir -p "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"
         cp -R "$ACTION_PATH/scripts" "$ACTION_PATH/prompts" "$RUNNER_TEMP/pi-action/"
@@ -575,6 +598,7 @@ runs:
       shell: bash
       env:
         PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}
+        PI_API_KEY_ENV: ${{ inputs.api_key_env }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -591,20 +615,23 @@ runs:
           if [ -d "$RUNNER_TEMP/pi-action-pristine" ]; then
             command -v sudo >/dev/null 2>&1 && sudo -n chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
             chmod -R u+w "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
-            rm -rf "$RUNNER_TEMP/pi-action"
-            mkdir -p "$RUNNER_TEMP/pi-action"
+            chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
             ap=""
             ws=""
-            [ -n "${ACTION_PATH:-}" ] && [ -d "$ACTION_PATH" ] && ap=$(cd "$ACTION_PATH" 2>/dev/null && pwd -P || true)
-            [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ] && ws=$(cd "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P || true)
+            [ -n "${ACTION_PATH:-}" ] && [ -d "$ACTION_PATH" ] && ap=$(cd "$ACTION_PATH" 2>/dev/null && pwd -P) || true
+            [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ] && ws=$(cd "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P) || true
             is_local_action="yes"
             if [ -n "$ap" ] && [ -d "$ap/scripts" ]; then
               case "$ap/" in
                 "${ws:-/}/"*) is_local_action="yes" ;;
-                *) [ -n "$ws" ] && is_local_action="no" ;;
+                *) if [ -n "$ws" ]; then is_local_action="no"; fi ;;
               esac
             fi
-            if [ "$is_local_action" = "no" ]; then
+            # `set -e` must never abort this trap before `pi-action-pristine`/the staging copy are removed.
+            if ! rm -rf "$RUNNER_TEMP/pi-action" || ! mkdir -p "$RUNNER_TEMP/pi-action"; then
+              echo "error: could not recreate \$RUNNER_TEMP/pi-action" >&2
+              restore_failed=1
+            elif [ "$is_local_action" = "no" ]; then
               # External action source: authoritative and untouchable by the lint step.
               cp -R "$ap/scripts" "$ap/prompts" "$RUNNER_TEMP/pi-action/" \
                 || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from $ap" >&2; restore_failed=1; }
@@ -612,6 +639,7 @@ runs:
               # `uses: ./` or nested local action: the pre-checkout pristine snapshot is the only trustworthy source.
               cp -R "$RUNNER_TEMP/pi-action-pristine/scripts" "$RUNNER_TEMP/pi-action-pristine/prompts" "$RUNNER_TEMP/pi-action/" \
                 || { echo "error: could not restore trusted \$RUNNER_TEMP/pi-action from pi-action-pristine" >&2; restore_failed=1; }
+              chmod -R u+w "$RUNNER_TEMP/pi-action" 2>/dev/null || true
             fi
             rm -rf "$RUNNER_TEMP/pi-action-pristine"
           fi
@@ -628,26 +656,35 @@ runs:
         if [ -n "${PI_REVIEW_LINT_CMD:-}" ] && command -v sudo >/dev/null 2>&1 && sudo -n -u nobody true 2>/dev/null; then
           sudo -n chown -R root:root "$RUNNER_TEMP/pi-action-pristine" 2>/dev/null || true
           nobody_grp=$(id -gn nobody 2>/dev/null || echo nogroup)
+          # Same private-child staging as the `pull_request` flow: the checkout is copied into `$lint_ws/src`
+          # so `.`'s `0755` never replaces the `0700` mode `mktemp` gave `$lint_ws` during the copy window.
           lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX) || lint_ws=""
           if [ -z "$lint_ws" ] \
-            || ! cp -a . "$lint_ws/" \
-            || ! rm -rf "$lint_ws/.git" \
-            || ! sudo -n chown -R "$(id -u):$nobody_grp" "$lint_ws" \
-            || ! sudo -n chmod -R u+rwX,g+rX,o-rwx "$lint_ws" \
-            || ! (cd "$lint_ws" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
+            || ! mkdir -p "$lint_ws/src" \
+            || ! cp -a . "$lint_ws/src/" \
+            || ! rm -rf "$lint_ws/src/.git" \
+            || ! sudo -n chown "$(id -u):$nobody_grp" "$lint_ws" \
+            || ! sudo -n chmod 0750 "$lint_ws" \
+            || ! sudo -n chown -R "$(id -u):$nobody_grp" "$lint_ws/src" \
+            || ! sudo -n chmod -R u+rwX,g+rX,o-rwx "$lint_ws/src" \
+            || ! (cd "$lint_ws/src" && python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints); then
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
           fi
         else
-          # Only the collector call is best-effort; restoring the worktree is NOT.
+          # Only the collector call is best-effort; restoring the worktree is NOT. Worktree state the caller
+          # prepared before this step is preserved unless hint collection itself changed it.
+          dirty_before=$(git status --porcelain 2>/dev/null || true)
           python3 "$RUNNER_TEMP/pi-action/scripts/run_review.py" --collect-hints || {
             echo "warning: static hint collection failed; continuing without hints" >&2
             : > "$RUNNER_TEMP/static-hints.md"
           }
-          git checkout -- . && git clean -ffd -q || {
-            echo "error: could not restore the PR worktree after static hint collection" >&2
-            restore_failed=1
-          }
+          if [ "$(git status --porcelain 2>/dev/null || true)" != "$dirty_before" ]; then
+            git checkout -- . && git clean -ffd -q || {
+              echo "error: could not restore the PR worktree after static hint collection" >&2
+              restore_failed=1
+            }
+          fi
         fi
 
     - name: Run Pi (command)

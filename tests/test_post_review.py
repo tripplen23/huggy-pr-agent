@@ -3431,11 +3431,17 @@ const count = 1;
             name = step.splitlines()[0]
             self.assertIn("PI_REVIEW_LINT_CMD", step, name)
             self.assertIn("PI_REVIEW_LINT_CMD: ${{ inputs.review_lint_cmd }}", step, name)
+            # Only the env-var *name* is bound here, never the key itself: `--collect-hints` needs
+            # `PI_API_KEY_ENV` to notice a custom-named job-scope credential, and a bare name cannot leak.
+            self.assertIn("PI_API_KEY_ENV: ${{ inputs.api_key_env }}", step, name)
+            # Note the colon/brace suffixes: a bare `PI_API_KEY` substring also matches `PI_API_KEY_ENV`,
+            # so the secret probe must be anchored to the actual value bindings.
             for forbidden in (
+                "PI_API_KEY:",
+                "inputs.api_key }}",
                 "GH_TOKEN",
                 "github_token",
                 "GITHUB_TOKEN",
-                "PI_API_KEY",
                 "PI_GCP_CREDENTIALS_JSON",
             ):
                 self.assertNotIn(forbidden, step, f"{name} must stay credential-free ({forbidden})")
@@ -4153,6 +4159,7 @@ const count = 1;
         import json
         import tempfile
         import urllib.request
+        from unittest import mock
 
         # 1. Vertex API-key auth (`GOOGLE_CLOUD_API_KEY`) and ambient gcloud/OAuth access tokens are live
         #    credentials too: they must block every external lint subprocess exactly like `PI_API_KEY`.
@@ -4163,27 +4170,52 @@ const count = 1;
             "+VALUE = 1\n"
         )
         lint_cmd = "echo 'pkg/ok.py:1: lint warning'"
+
+        class _FakeLintProc:
+            returncode = 0
+            stdout = "pkg/ok.py:1: lint warning\n"
+            stderr = ""
+
         for credential in (
             "GOOGLE_CLOUD_API_KEY",
             "CLOUDSDK_AUTH_ACCESS_TOKEN",
             "GOOGLE_OAUTH_ACCESS_TOKEN",
         ):
             self.assertIn(credential, run_review.CREDENTIAL_ENV_KEYS)
+            control_cmds: list[list[str]] = []
             gate_cmds: list[list[str]] = []
+
+            def control_runner(cmd, **kwargs):
+                control_cmds.append(list(cmd))
+                return _FakeLintProc()
 
             def gate_runner(cmd, **kwargs):
                 gate_cmds.append(list(cmd))
                 raise AssertionError(f"external probe must be refused: {cmd}")
 
             gated = "unset"
-            with credential_free_env(), no_external_tools():
-                os.environ[credential] = "live-credential"
-                try:
-                    self.assertTrue(run_review._has_live_credentials_in_env(), credential)
-                    with tempfile.TemporaryDirectory() as tmp:
-                        worktree = pathlib.Path(tmp) / "wt"
-                        (worktree / "pkg").mkdir(parents=True)
-                        (worktree / "pkg" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+            with credential_free_env(), no_external_tools(), mock.patch.object(
+                run_review, "_unprivileged_user_available", return_value=True
+            ):
+                with tempfile.TemporaryDirectory() as tmp:
+                    worktree = pathlib.Path(tmp) / "wt"
+                    (worktree / "pkg").mkdir(parents=True)
+                    (worktree / "pkg" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+                    # CR #16 control: without the credential the SAME call reaches `gate_runner`, so an
+                    # empty `gate_cmds` below proves the gate fired (and not that the probe is dead code).
+                    control_hints = run_review.collect_diff_static_hints(
+                        diff,
+                        ["pkg/ok.py"],
+                        worktree_root=str(worktree),
+                        custom_lint_cmd=lint_cmd,
+                        runner=control_runner,
+                    )
+                    self.assertGreaterEqual(len(control_cmds), 1, credential)
+                    self.assertIn("`pkg/ok.py:1`", control_hints, credential)
+                    # CR #17: `mock.patch.dict` always restores the caller environment (even on failure),
+                    # so a regression can never leak a live credential into later assertions or tests.
+                    with mock.patch.dict(os.environ, {credential: "live-credential"}):
+                        self.assertTrue(run_review._has_live_credentials_in_env(), credential)
                         gated = run_review.collect_diff_static_hints(
                             diff,
                             ["pkg/ok.py"],
@@ -4191,8 +4223,7 @@ const count = 1;
                             custom_lint_cmd=lint_cmd,
                             runner=gate_runner,
                         )
-                finally:
-                    os.environ.pop(credential, None)
+                    self.assertNotIn(credential, os.environ)
             self.assertEqual(gate_cmds, [], credential)
             self.assertEqual(gated, "", credential)
 
@@ -4377,9 +4408,24 @@ const count = 1;
             ),
             2,
         )
-        # Group/other permissions are read+traverse only (never world-readable `a+rX`).
-        self.assertEqual(action_text.count('chmod -R u+rwX,g+rX,o-rwx "$lint_ws"'), 2)
+        # Group/other permissions are read+traverse only (never world-readable `a+rX`), and the lock-down
+        # applies to the private `src/` child so the `0700` mode `mktemp` gave `$lint_ws` is never
+        # overwritten by `.`'s `0755` while the copy is still in progress.
+        self.assertEqual(action_text.count('chmod -R u+rwX,g+rX,o-rwx "$lint_ws/src"'), 2)
+        self.assertNotIn('chmod -R u+rwX,g+rX,o-rwx "$lint_ws"', action_text)
+        self.assertEqual(action_text.count('mkdir -p "$lint_ws/src"'), 2)
+        self.assertEqual(action_text.count('chmod 0750 "$lint_ws"'), 2)
+        self.assertEqual(action_text.count('chown "$(id -u):$nobody_grp" "$lint_ws"'), 2)
+        self.assertEqual(action_text.count('cp -a . "$lint_ws/src/"'), 2)
+        self.assertEqual(action_text.count('rm -rf "$lint_ws/src/.git"'), 2)
+        self.assertEqual(action_text.count('cd "$lint_ws/src" &&'), 2)
+        self.assertNotIn('cp -a . "$lint_ws/"', action_text)
         self.assertNotIn("a+rX", action_text)
+        # Worktree state the caller prepared before the hint step is preserved: the restore only runs
+        # when hint collection actually changed the checkout.
+        self.assertEqual(
+            action_text.count('dirty_before=$(git status --porcelain 2>/dev/null || true)'), 2
+        )
         self.assertNotIn("$HOME\" \"$(dirname", action_text)
         pristine_rm = 'rm -rf "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"'
         segments = action_text.split(pristine_rm)
@@ -4387,6 +4433,9 @@ const count = 1;
         for before in segments[:-1]:
             self.assertIn('chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/pi-action-pristine"', before[-500:])
             self.assertIn('chmod -R u+w "$RUNNER_TEMP/pi-action-pristine"', before[-500:])
+            # A read-only staging copy must be writable again before `rm -rf` tries to delete it.
+            self.assertIn('chmod -R u+w "$RUNNER_TEMP/pi-action"', before[-500:])
+        self.assertGreaterEqual(action_text.count('chmod -R u+w "$RUNNER_TEMP/pi-action"'), 4)
         self.assertIn("Judge pass interrupted (partial coverage)", action_text)
         # Line-anchored banner detection: prose in a quoted finder comment can never suppress the warning.
         self.assertIn('ln.strip().startswith("> ⚠️ **Judge pass interrupted")', action_text)
@@ -4406,8 +4455,6 @@ const count = 1;
         def nobody_runner(cmd, **kwargs):
             nobody_cmds.append(list(cmd))
             return _FakeProc()
-
-        from unittest import mock
 
         with credential_free_env(), mock.patch.object(
             run_review, "_unprivileged_user_available", return_value=True
@@ -4670,6 +4717,34 @@ const count = 1;
         self.assertEqual(unchanged, already)
         self.assertEqual(unchanged.count("Judge pass interrupted"), 1)
 
+        # CR #15: `insert_at` is resolved over `header_lines` only. A fenced sample in a finding body with
+        # COLUMN-0 `**Effort:**` / `**Verdict:**` lines must not drag the banner into the finding body.
+        fenced_body = (
+            "## Review by Huggy\n\n"
+            "**Verdict:** needs changes\n"
+            "**Effort:** 3 · **Security:** No issues\n\n"
+            "### `src/a.ts:1` · High · Guard the export\n\n"
+            "The expected summary header is:\n\n"
+            "```markdown\n"
+            "**Effort:** 9\n"
+            "**Verdict:** fake\n"
+            "```\n\n"
+            "Never publish that sample.\n"
+        )
+        fenced = run_banner_scan(fenced_body)
+        banner_at = fenced.index(banner)
+        first_heading_at = fenced.index("### `src/a.ts:1`")
+        self.assertLess(banner_at, first_heading_at, fenced)
+        self.assertIn("publishing unverified finder candidates", fenced[:first_heading_at])
+        # The finding body keeps its fenced sample verbatim and gains no banner of its own.
+        self.assertEqual(fenced.count("Judge pass interrupted"), 1)
+        self.assertIn("**Effort:** 9\n**Verdict:** fake", fenced)
+        self.assertIn("Never publish that sample.", fenced)
+        self.assertNotIn("publishing unverified", fenced[first_heading_at:])
+        # The original header order is preserved (the banner lands after the header lines, not at line 0).
+        self.assertTrue(fenced.startswith("## Review by Huggy\n"))
+        self.assertLess(fenced.index("**Effort:** 3"), banner_at)
+
     def test_v123_ddl_precision_per_clause_and_multiline(self):
         """Huggy Nit #1/#2 + CR #8-#10: DDL detection names the hazard and never reclassifies prose."""
         # (a) A docstring, a log line, and an already-`CONCURRENTLY` string executed through a migration
@@ -4812,6 +4887,7 @@ const count = 1;
     def test_v123_api_key_env_indirection_blocks_subprocesses(self):
         """Huggy Nit #3: a custom-named `PI_API_KEY_ENV` secret is a live credential too."""
         import tempfile
+        from unittest import mock
 
         diff = (
             "diff --git a/pkg/ok.py b/pkg/ok.py\n"
@@ -4819,32 +4895,61 @@ const count = 1;
             "@@ -0,0 +1,1 @@\n"
             "+VALUE = 1\n"
         )
-        spawned: list[list[str]] = []
+        lint_cmd = "echo pkg/ok.py:1: lint warning"
+        control_cmds: list[list[str]] = []
+        gate_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            returncode = 0
+            stdout = "pkg/ok.py:1: lint warning\n"
+            stderr = ""
+
+        def control_runner(cmd, **kwargs):
+            control_cmds.append(list(cmd))
+            return _FakeProc()
 
         def gate_runner(cmd, **kwargs):
-            spawned.append(list(cmd))
+            gate_cmds.append(list(cmd))
             raise AssertionError(f"external probe must be refused: {cmd}")
 
-        with credential_free_env(), no_external_tools():
-            os.environ["PI_API_KEY_ENV"] = "CUSTOM_ORG_SECRET"
-            os.environ["CUSTOM_ORG_SECRET"] = "live"
-            try:
-                self.assertTrue(run_review._has_live_credentials_in_env())
-                with tempfile.TemporaryDirectory() as tmp:
-                    worktree = pathlib.Path(tmp) / "wt"
-                    (worktree / "pkg").mkdir(parents=True)
-                    (worktree / "pkg" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
-                    hints = run_review.collect_diff_static_hints(
+        gated = "unset"
+        with credential_free_env(), no_external_tools(), mock.patch.object(
+            run_review, "_unprivileged_user_available", return_value=True
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                worktree = pathlib.Path(tmp) / "wt"
+                (worktree / "pkg").mkdir(parents=True)
+                (worktree / "pkg" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+                # CR #16 control: with NO credential in scope the very same call DOES reach the sandboxed
+                # `gate_runner`, so a later empty call list really means "blocked", not "never wired up".
+                control_hints = run_review.collect_diff_static_hints(
+                    diff,
+                    ["pkg/ok.py"],
+                    worktree_root=str(worktree),
+                    custom_lint_cmd=lint_cmd,
+                    runner=control_runner,
+                )
+                self.assertGreaterEqual(len(control_cmds), 1)
+                self.assertEqual(control_cmds[0][:6], ["sudo", "-n", "-u", "nobody", "--", "env"])
+                self.assertEqual(control_cmds[0][-3:], ["bash", "-c", lint_cmd])
+                self.assertIn("`pkg/ok.py:1`", control_hints)
+                # CR #17: `mock.patch.dict` restores the caller environment even when an assertion fails,
+                # so a regression can never leak `CUSTOM_ORG_SECRET` into the rest of the suite.
+                with mock.patch.dict(
+                    os.environ, {"PI_API_KEY_ENV": "CUSTOM_ORG_SECRET", "CUSTOM_ORG_SECRET": "live"}
+                ):
+                    self.assertTrue(run_review._has_live_credentials_in_env())
+                    gated = run_review.collect_diff_static_hints(
                         diff,
                         ["pkg/ok.py"],
                         worktree_root=str(worktree),
-                        custom_lint_cmd="echo pkg/ok.py:1: lint warning",
+                        custom_lint_cmd=lint_cmd,
                         runner=gate_runner,
                     )
-            finally:
-                os.environ.pop("CUSTOM_ORG_SECRET", None)
-        self.assertEqual(spawned, [])
-        self.assertEqual(hints, "")
+                self.assertEqual(os.environ.get("CUSTOM_ORG_SECRET"), None)
+                self.assertEqual(os.environ.get("PI_API_KEY_ENV"), None)
+        self.assertEqual(gate_cmds, [])
+        self.assertEqual(gated, "")
 
     def test_v123_judge_excerpt_budget_hint_boundary_and_json_redaction(self):
         """CR #12/#13/#14: bounded Judge excerpts, whole-line hint budget, redacted JSON titles."""
@@ -4960,7 +5065,8 @@ const count = 1;
             real_rmtree(str(leftover_root), ignore_errors=True)
         self.assertIn("could not be removed", stderr.getvalue())
 
-        # CR #14: the `--json-out` artifact redacts the live API key like the published markdown.
+        # CR #14: the `--json-out` artifact redacts the live API key like the published markdown — for
+        # EVERY persisted candidate, including the ones that were NOT selected for publication.
         secret = "sk-live-" + "Z7q2" * 6
         with tempfile.TemporaryDirectory() as tmp:
             out = pathlib.Path(tmp, "summary.json")
@@ -4975,18 +5081,37 @@ const count = 1;
                         "rest": f"High · Guard the {secret} export",
                         "body_text": f"Never ship `{secret}` in a client bundle.",
                         "confidence": 91,
-                    }
+                    },
+                    {
+                        "path": "src/b.ts",
+                        "start": 9,
+                        "end": 9,
+                        "severity": "low",
+                        "rest": f"Low · Tighten the {secret} fallback",
+                        "body_text": f"The retry path echoes {secret} into the log.",
+                        "confidence": 88,
+                    },
                 ],
                 3,
                 False,
                 False,
+                max_findings=1,
                 api_key=secret,
             )
             raw = out.read_text(encoding="utf-8")
             payload = json.loads(raw)
         self.assertNotIn(secret, raw)
-        self.assertIn("[redacted]", payload["candidates"][0]["title"])
-        self.assertIn("[redacted]", payload["candidates"][0]["body"])
+        self.assertEqual(len(payload["candidates"]), 2)
+        # Only the `High` candidate is ranked into the published set, so candidate 1 is unselected...
+        self.assertTrue(payload["candidates"][0]["published"])
+        self.assertFalse(payload["candidates"][1]["published"])
+        # ...and an unselected candidate is still a persisted artifact, so it is redacted too.
+        for candidate in payload["candidates"]:
+            self.assertIn("[redacted]", candidate["title"])
+            self.assertIn("[redacted]", candidate["body"])
+            self.assertNotIn(secret, candidate["title"])
+            self.assertNotIn(secret, candidate["body"])
+        self.assertNotIn(secret[:8], raw)
 
     def test_v123_judge_decisions_never_fabricate_confidence(self):
         """CR #15/#16: a missing `confidence` or conflicting duplicate rows leave a candidate undecided."""
@@ -5089,6 +5214,390 @@ const count = 1;
         self.assertEqual(summary["candidates"][0]["severity"], "low")
         self.assertIsNone(summary["candidates"][0]["confidence"])
         self.assertIn("Judge pass interrupted (partial coverage)", review_md)
+
+    def test_v124_judge_confidence_overflow_and_cited_excerpt_edges(self):
+        """CR #9-#11: a huge Judge `confidence` is skipped, and cited excerpt lines are never lost."""
+        import re
+
+        def pad(tag: str, width: int = 180, fill: str = "x") -> str:
+            return tag + fill * (width - len(tag))
+
+        # CR #9: `float(10**500)` raises `OverflowError`, so an oversized row must be skipped instead of
+        # crashing the whole parse; a 500-digit numeric *string* decays to `inf` and is skipped as well.
+        cands = [
+            {
+                "path": "src/a.ts",
+                "start": 1,
+                "end": 1,
+                "severity": "high",
+                "rest": "High · Guard the export",
+                "body_text": "Callers crash on null.",
+                "confidence": 91,
+            },
+            {
+                "path": "src/b.ts",
+                "start": 8,
+                "end": 8,
+                "severity": "high",
+                "rest": "High · Guard the retry",
+                "body_text": "Retries swallow the error.",
+                "confidence": 91,
+            },
+        ]
+        for oversized in (10**500, "9" * 500):
+            decisions = {
+                "decisions": [
+                    {"index": 0, "action": "keep", "confidence": oversized},
+                    {"index": 1, "action": "keep", "confidence": 92},
+                ]
+            }
+            try:
+                parsed = run_review.parse_validated_judge_decisions(decisions, 2)
+            except OverflowError as exc:  # pragma: no cover - the regression this test pins
+                self.fail(f"oversized confidence ({type(oversized).__name__}) raised OverflowError: {exc}")
+            self.assertEqual(parsed, {1: ("keep", 92)})
+            decided = run_review.apply_judge_decisions([dict(c) for c in cands], decisions)
+            self.assertEqual(len(decided), 2)
+            # Candidate 1 keeps its real severity and the real Judge confidence.
+            self.assertEqual(decided[1]["severity"], "high")
+            self.assertEqual(decided[1]["confidence"], 92)
+            # Candidate 0 stays undecided: demoted to Low, and NO confidence is fabricated for it.
+            self.assertEqual(decided[0]["severity"], "low")
+            self.assertIsNone(decided[0].get("confidence"))
+            self.assertIsNone(run_review._optional_confidence(decided[0]))
+
+        # CR #10: a citation deep inside a long enclosing Python function keeps every cited line even
+        # though the leading context alone already busts the 6,000-char Judge budget. `render_judge_excerpt`
+        # used to slice the rendered block from the head, which threw the cited lines away with the tail.
+        flines = (
+            ["def handler(a, b):"]
+            + [pad(f"row{n:02d} ") for n in range(2, 40)]
+            + [pad(f"row{n:02d} ", fill="y") for n in range(40, 50)]
+            + [pad(f"row{n:02d} ", fill="w") for n in range(50, 70)]
+        )
+        self.assertEqual(len(flines), 69)
+        self.assertTrue(all(len(line) == 180 for line in flines[1:]))
+        # `def handler(...)` at L1 makes the enclosing window start at L1, so the raw prefix is long enough
+        # to overflow the whole character budget on its own.
+        self.assertEqual(run_review.extract_enclosing_excerpt(flines, 40, 49), (1, 69))
+        self.assertGreater(
+            sum(len(line) for line in flines[:39]), run_review.JUDGE_EXCERPT_MAX_CHARS
+        )
+        narrow = run_review.render_judge_excerpt(flines, 40, 49, "src/big.ts")
+        self.assertLessEqual(len(narrow), run_review.JUDGE_EXCERPT_MAX_CHARS)
+        for cited in range(40, 50):
+            self.assertTrue(re.search(rf">> L{cited}\s", narrow), f"L{cited} lost from the excerpt")
+        self.assertIn("row40 ", narrow)
+        self.assertIn("row49 ", narrow)
+        # The enclosing context was trimmed first: it is expendable, the citation is not.
+        self.assertNotIn("def handler(a, b):", narrow)
+        self.assertNotIn("row02 ", narrow)
+        self.assertNotIn("row10 ", narrow)
+
+        # CR #11: a 120-line citation of 240-char lines keeps BOTH edges plus the omission marker inside
+        # the character budget instead of truncating away the tail of the citation.
+        wide = [pad(f"line{n:03d} ", width=240, fill="q") for n in range(1, 131)]
+        self.assertTrue(all(len(line) == 240 for line in wide))
+        block = run_review.render_judge_excerpt(wide, 1, 120, "src/wide.ts")
+        self.assertLessEqual(len(block), run_review.JUDGE_EXCERPT_MAX_CHARS)
+        self.assertTrue(re.search(r">> L1\s", block), block[:200])
+        self.assertTrue(re.search(r">> L120\s", block), block[-200:])
+        self.assertIn("lines omitted", block)
+        self.assertIn("src/wide.ts", block)
+        # The elided middle is described (with a `read(...)` hint), never invented.
+        self.assertNotIn("line060 ", block)
+        self.assertNotIn("line080 ", block)
+
+    def test_v124_static_hint_cleanup_is_silent_and_oversized_hints_are_skipped(self):
+        """CR #12/#13: an expected sticky-`/tmp` cleanup never warns, and one huge hint never stops the rest."""
+        import io
+        import tempfile
+        from unittest import mock
+
+        diff = (
+            "diff --git a/pkg/ok.py b/pkg/ok.py\n"
+            "+++ b/pkg/ok.py\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+LINE_ONE = 1\n"
+            "+LINE_TWO = 2\n"
+            "+LINE_THREE = 3\n"
+        )
+
+        class _FakeProc:
+            def __init__(self, stdout: str = "", returncode: int = 0):
+                self.stdout = stdout
+                self.stderr = ""
+                self.returncode = returncode
+
+        def _worktree(root: pathlib.Path) -> pathlib.Path:
+            worktree = root / "wt"
+            (worktree / "pkg").mkdir(parents=True)
+            (worktree / "pkg" / "ok.py").write_text(
+                "LINE_ONE = 1\nLINE_TWO = 2\nLINE_THREE = 3\n", encoding="utf-8"
+            )
+            return worktree
+
+        # CR #12: under sticky `/tmp`, `nobody` empties the directory and the trailing `rmdir` fails on the
+        # `runner`-owned parent. That non-zero return is EXPECTED, so it must never surface as a warning
+        # once the residual `shutil.rmtree` actually removed the directory.
+        cleanup_cmds: list[list[str]] = []
+
+        def sticky_runner(cmd, **kwargs):
+            cleanup_cmds.append(list(cmd))
+            if cmd[:7] == ["sudo", "-n", "-u", "nobody", "--", "rm", "-rf"]:
+                return _FakeProc(returncode=1)
+            return _FakeProc(stdout="pkg/ok.py:1: lint warning\n")
+
+        stderr = io.StringIO()
+        with credential_free_env(), no_external_tools(), mock.patch.object(
+            run_review, "_unprivileged_user_available", return_value=True
+        ), contextlib.redirect_stderr(stderr):
+            with tempfile.TemporaryDirectory() as tmp:
+                worktree = _worktree(pathlib.Path(tmp))
+                quiet = run_review.collect_diff_static_hints(
+                    diff,
+                    ["pkg/ok.py"],
+                    worktree_root=str(worktree),
+                    custom_lint_cmd="huggy-lint",
+                    runner=sticky_runner,
+                )
+        self.assertIn("`pkg/ok.py:1`", quiet)
+        # The `nobody` cleanup really ran and really returned non-zero...
+        self.assertEqual(cleanup_cmds[-1][:7], ["sudo", "-n", "-u", "nobody", "--", "rm", "-rf"])
+        # ...and yet no cleanup warning (and no leftover-dir diagnostic) was written.
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertNotIn("could not be removed", stderr.getvalue())
+        self.assertNotIn("cleanup of", stderr.getvalue())
+
+        # CR #13: the first diagnostic is longer than the whole hint budget. It is SKIPPED (not emitted
+        # truncated, and not a reason to stop scanning) so the second, shorter diagnostic still lands.
+        oversized_msg = "B" + "z" * 2100
+        small_msg = "S" * 50
+        stdout = f"pkg/ok.py:1: {oversized_msg}\npkg/ok.py:2: {small_msg}\n"
+
+        def two_diag_runner(cmd, **kwargs):
+            if cmd[:7] == ["sudo", "-n", "-u", "nobody", "--", "rm", "-rf"]:
+                return _FakeProc()
+            return _FakeProc(stdout=stdout)
+
+        with credential_free_env(), no_external_tools(), mock.patch.object(
+            run_review, "_unprivileged_user_available", return_value=True
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                worktree = _worktree(pathlib.Path(tmp))
+                budgeted = run_review.collect_diff_static_hints(
+                    diff,
+                    ["pkg/ok.py"],
+                    worktree_root=str(worktree),
+                    custom_lint_cmd="huggy-lint",
+                    runner=two_diag_runner,
+                )
+        self.assertGreater(
+            len(f"- `pkg/ok.py:1` {oversized_msg}"), run_review.STATIC_HINT_MAX_CHARS
+        )
+        self.assertNotIn("pkg/ok.py:1`", budgeted)
+        self.assertEqual(budgeted, f"- `pkg/ok.py:2` {small_msg}")
+        self.assertLessEqual(len(budgeted), run_review.STATIC_HINT_MAX_CHARS)
+
+    def test_v124_cargo_toml_trailing_header_comment_and_multiline_string(self):
+        """CR #2/#3: `[package] # comment` is a header, and a `description` sample never leaks keys."""
+        import tempfile
+
+        manifest = (
+            "[workspace.package]\n"
+            'edition = "2024"\n'
+            "[package] # crate settings\n"
+            'description = """\n'
+            "[workspace.package]\n"
+            'edition = "2015"\n'
+            '"""\n'
+            'edition = "2021"\n'
+        )
+        tables = fetch_pr_context._parse_toml_tables(manifest)
+        # The trailing `# crate settings` comment does not hide the `[package]` header...
+        self.assertIn("package", tables)
+        self.assertIn("workspace.package", tables)
+        self.assertEqual(tables["workspace.package"], 'edition = "2024"')
+        self.assertIn('edition = "2021"', tables["package"])
+        # ...and neither the quoted `[workspace.package]` header nor the quoted `edition` inside the
+        # multiline `description` string can open a table or shadow the real `edition` key below it
+        # (the multiline body is masked, so exactly one real `edition` line remains in `[package]`).
+        self.assertEqual(tables["package"].count('edition = "'), 1)
+        self.assertNotIn('edition = "2015"', tables["package"])
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "Cargo.toml").write_text(manifest, encoding="utf-8")
+            versions = fetch_pr_context.detect_stack_versions(tmp)
+        self.assertEqual(versions.get("rust-edition"), "2021")
+        self.assertNotEqual(versions.get("rust-edition"), "2015")
+
+    def test_v124_rule_imports_ignore_blockquote_fences_indented_and_inline_code(self):
+        """CR #4/#5 + Huggy Nit #10: quoted fences, 4-space code, and invalid openers are all code."""
+        rules = (
+            "> ```md\n"
+            "> @docs/quoted.md\n"
+            "> ```\n"
+            "    @docs/indented.md\n"
+            "```foo` @docs/real.md\n"
+        )
+        # The blockquoted fence swallows `@docs/quoted.md`, the 4-space line is an indented code block, and
+        # the backtick-in-info-string line is NOT a fence opener — so its real `@path` is still scanned.
+        self.assertEqual(fetch_pr_context._rule_import_refs(rules), ["docs/real.md"])
+        # Inline backtick spans are code too, and an indented `@path` alone resolves to nothing.
+        self.assertEqual(
+            fetch_pr_context._rule_import_refs("See `@docs/inline.md` and then @docs/real.md.\n"),
+            ["docs/real.md"],
+        )
+        self.assertEqual(fetch_pr_context._rule_import_refs("    @docs/indented.md\n"), [])
+
+    def test_v124_ddl_actions_signature_reflow_and_bundle_scoped_risks(self):
+        """CR #6-#8 + Huggy Nit #5/#8/#9: per-action DDL, multi-line SQL, reflowed signatures, bundle scope."""
+        def sql_diff(path: str, body_lines: list[str]) -> str:
+            head = [f"diff --git a/{path} b/{path}", f"+++ b/{path}", f"@@ -0,0 +1,{len(body_lines)} @@"]
+            return "\n".join(head + ["+" + line for line in body_lines]) + "\n"
+
+        # (a) The `NOT NULL` audit is per top-level ALTER action, so a `DEFAULT` on a *different* action
+        #     never excuses the added column, while a `DEFAULT` on the adding action itself keeps it quiet.
+        flagged = fetch_pr_context.scan_deterministic_risks(
+            sql_diff(
+                "db/0003_plan.sql",
+                ["ALTER TABLE t ADD COLUMN b int NOT NULL, ALTER COLUMN a SET DEFAULT 0;"],
+            )
+        )
+        self.assertEqual(len(flagged), 1, flagged)
+        self.assertIn("ALTER TABLE … NOT NULL without DEFAULT", flagged[0])
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff("db/0004_plan.sql", ["ALTER TABLE t ADD COLUMN b int NOT NULL DEFAULT 0;"])
+            ),
+            [],
+        )
+        # (b) A test fixture is never a schema change, even when its multi-line `ALTER TABLE` is added.
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff("tests/fixtures/migration.sql", ["ALTER TABLE users", "  ADD COLUMN plan text NOT NULL;"])
+            ),
+            [],
+        )
+        # (c) Multi-line `.sql` `CREATE INDEX` is assembled before probing, so a line-1-only scan can never
+        #     report a bare `CREATE INDEX` while `CONCURRENTLY` sits on the next added line.
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff("db/0007_idx.sql", ["CREATE INDEX", "  CONCURRENTLY idx ON t (id);"])
+            ),
+            [],
+        )
+        blocked_index = fetch_pr_context.scan_deterministic_risks(
+            sql_diff("db/0008_idx.sql", ["CREATE INDEX", "  idx ON t (id);"])
+        )
+        self.assertEqual(len(blocked_index), 1, blocked_index)
+        self.assertIn("`CREATE INDEX`", blocked_index[0])
+        # (d) A multi-line triple-quoted `op.execute(...)` payload in a non-`.sql` migration is reassembled
+        #     from the hunk and probed as SQL.
+        alembic = fetch_pr_context.scan_deterministic_risks(
+            sql_diff(
+                "alembic/versions/0002_plan.py",
+                ['op.execute("""', "ALTER TABLE users", "ADD COLUMN plan text NOT NULL", '""")'],
+            )
+        )
+        self.assertEqual(len(alembic), 1, alembic)
+        self.assertIn("ALTER TABLE … NOT NULL without DEFAULT", alembic[0])
+        # (e) A signature that was only reformatted across lines has no arity on its header line, so it is
+        #     never reported as "changed parameters".
+        reflowed = (
+            "diff --git a/src/api.py b/src/api.py\n"
+            "+++ b/src/api.py\n"
+            "@@ -1,1 +1,4 @@\n"
+            "-def process(a, b):\n"
+            "+def process(\n"
+            "+    a,\n"
+            "+    b,\n"
+            "+):\n"
+        )
+        self.assertEqual(fetch_pr_context.scan_deterministic_risks(reflowed), [])
+        # (f) `format_pr_context` scopes mechanical signals to the review bundle: a risk that belongs to
+        #     `src/b.py` is never raised against a bundle that only owns `src/a.py`.
+        data = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "title": "Harden sessions",
+                        "author": {"login": "dev"},
+                        "baseRefName": "main",
+                        "headRefName": "feat",
+                        "body": "Closes #1",
+                        "closingIssuesReferences": {"nodes": []},
+                        "comments": {"nodes": []},
+                        "commits": {"nodes": []},
+                        "reviewThreads": {"nodes": []},
+                    }
+                }
+            }
+        }
+        two_file_diff = (
+            "diff --git a/src/a.py b/src/a.py\n"
+            "+++ b/src/a.py\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-def kept(a):\n"
+            "+def kept(a, b):\n"
+            "diff --git a/src/b.py b/src/b.py\n"
+            "+++ b/src/b.py\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-def removed_sig(user_id):\n"
+            "-    return user_id\n"
+        )
+        only_a = [
+            {
+                "path": "src/a.py",
+                "content": "def kept(a, b):\n",
+                "start": 1,
+                "end": 1,
+                "additions": 1,
+                "deletions": 1,
+                "changed_lines": 2,
+                "annotated": "def kept(a, b):\n",
+            }
+        ]
+        scoped_ctx = fetch_pr_context.format_pr_context(
+            data, diff_text=two_file_diff, bundle_files=only_a
+        )
+        self.assertIn("`src/a.py`: public signature `kept` was changed parameters", scoped_ctx)
+        self.assertNotIn("removed_sig", scoped_ctx)
+        self.assertNotIn("`src/b.py`", scoped_ctx)
+        # Unscoped (no explicit bundle) still reports both files' signals.
+        self.assertIn("removed_sig", fetch_pr_context.format_pr_context(data, diff_text=two_file_diff))
+
+    def test_v124_closing_markup_ignores_fenced_and_mid_tag_details(self):
+        """Huggy Nit #2: `<details>` inside a fence/inline span, or cut mid-tag, needs no synthetic closer."""
+        # A quoted/plausible-code `<details>` inside a fence is data: only the fence gets re-closed.
+        self.assertEqual(post_review._closing_markup("x\n```html\n<details>\n<summary>s"), "\n```")
+        self.assertEqual(post_review._closing_markup("x\n~~~\n<details>\n"), "\n~~~")
+        # Inline backtick spans are code as well.
+        self.assertEqual(post_review._closing_markup("x `` `<details>` `` y"), "")
+        # A body cut mid-tag (`<details` with no `>`) never counted as an open block.
+        self.assertEqual(post_review._closing_markup("x\n<details"), "")
+        self.assertEqual(post_review._closing_markup('x\n<details class="a"'), "")
+        # A real open tag still gets exactly one closer.
+        self.assertEqual(post_review._closing_markup('x\n<details class="a">\nbody'), "\n</details>")
+        self.assertEqual(post_review._closing_markup("x\n<DETAILS>\nbody"), "\n</details>")
+        self.assertEqual(
+            post_review._closing_markup("<details>\nouter\n<details>\ninner\n</details>"),
+            "\n</details>",
+        )
+
+        # End to end: a truncated body whose only `<details>` lives inside a fence gains no `</details>`,
+        # and one that is cut mid-tag gains none either.
+        fenced_details = (
+            "<!-- pi id=abc123abc123 -->\n\nSee this sample:\n\n```html\n<details>\n<summary>x</summary>\n"
+            + "q" * 70000
+        )
+        fenced_cut = post_review.truncate_preserving_marker(fenced_details, 60000)
+        self.assertLessEqual(len(fenced_cut), 60000)
+        self.assertEqual(fenced_cut.count("<details>"), 1)
+        self.assertEqual(fenced_cut.count("</details>"), 0)
+        partial_tag = "<!-- pi id=abc123abc123 -->\n<details" + "p" * 70000
+        partial_cut = post_review.truncate_preserving_marker(partial_tag, 60000)
+        self.assertLessEqual(len(partial_cut), 60000)
+        self.assertEqual(partial_cut.count("</details>"), 0)
 
 
 if __name__ == "__main__":
