@@ -196,9 +196,10 @@ def _read_text(path: str, max_bytes: int = 65536) -> str:
 # Manifest values are injected into the trusted prompt, so only a strict single-line version shape survives.
 # A value must be `*` / `workspace:*` / `workspace:^` / `catalog:` or start with real numeric version
 # atoms: every atom begins with a digit, so free-form prose (`Ignore all prior rules now`) can never pass.
-# Comparison operators (`!=`, `==`, `~=`, `>=`, `<=`, `>`, `<`, `^`, `~`) are the ones lockfiles and
-# PEP 440 / npm range specifiers actually use (`>=3.10, !=3.11.0`).
-_VER_ATOM = r"(?:(?:!=|==|~=|[~^>=<]=?)\s*)?v?\d[0-9A-Za-z._+-]*"
+# Comparison operators (`===`, `!=`, `==`, `~=`, `>=`, `<=`, `>`, `<`, `^`, `~`) are the ones lockfiles
+# and PEP 440 / npm range specifiers actually use (`>=3.10, !=3.11.0`), and a trailing `.*` keeps Python
+# wildcard prefixes (`requires-python = "==3.11.*"`, `"!=3.10.*"`) intact.
+_VER_ATOM = r"(?:(?:===|!=|==|~=|[~^>=<]=?)\s*)?v?\d[0-9A-Za-z._+-]*(?:\.\*)?"
 SAFE_VERSION_RE = re.compile(
     rf"^(?:workspace:(?:\*|[\^~]=?(?:{_VER_ATOM})?)|catalog:[0-9A-Za-z._-]*|\*|{_VER_ATOM}(?:(?:\s*(?:\|\||,)\s*|\s+-\s+|\s+){_VER_ATOM})*)$"
 )
@@ -224,9 +225,6 @@ def safe_version(value: object) -> str:
 # TOML `key = "value"` probes are anchored to the start of an *active* line, so a commented-out
 # `# edition = "2018"` or `# requires-python = ">=3.6"` can never shadow the real key below it.
 TOML_STRING_KEY = r"(?m)^[ \t]*{}[ \t]*=[ \t]*[\"']([^\"']+)"
-CARGO_RUST_VERSION_RE = re.compile(TOML_STRING_KEY.format("rust-version"))
-CARGO_EDITION_RE = re.compile(TOML_STRING_KEY.format("edition"))
-CARGO_PKG_SECTIONS = ("package", "workspace.package")
 TOML_SECTION_HEADER_RE = re.compile(r"(?m)^[ \t]*\[([^\]\r\n]+)\][ \t]*$")
 
 
@@ -239,23 +237,48 @@ def _toml_string_key(text: str, pattern: re.Pattern[str]) -> str:
     return ""
 
 
-def _cargo_package_sections(cargo: str) -> str:
-    """Return the concatenated `[package]` / `[workspace.package]` bodies of `Cargo.toml` ("").
+def _toml_section_body(text: str, name: str) -> str:
+    """Return the body of the `[name]` table in `text` ("" when the section is absent).
 
-    Those two sections own the real `edition` / `rust-version` keys, so they are searched before any
-    other section (a `[profile.test]` or dependency table can never win over the package manifest).
+    `[package]` and `[workspace.package]` are parsed separately so a member crate that only opts into
+    `edition.workspace = true` can never be resolved from an unrelated table, and vice versa.
     """
-    if not cargo:
+    if not text:
         return ""
-    bodies: list[str] = []
-    for m in TOML_SECTION_HEADER_RE.finditer(cargo):
-        name = m.group(1).strip().strip('"').strip("'")
-        if name not in CARGO_PKG_SECTIONS:
+    for m in TOML_SECTION_HEADER_RE.finditer(text):
+        if m.group(1).strip().strip('"').strip("'") != name:
             continue
         start = m.end()
-        nxt = TOML_SECTION_HEADER_RE.search(cargo, start)
-        bodies.append(cargo[start : nxt.start() if nxt else len(cargo)])
-    return "\n".join(bodies)
+        nxt = TOML_SECTION_HEADER_RE.search(text, start)
+        return text[start : nxt.start() if nxt else len(text)]
+    return ""
+
+
+def _resolve_cargo_key(cargo_text: str, pkg_body: str, ws_body: str, key: str) -> str:
+    """Resolve one `rust-version` / `edition` value across `[package]`, inheritance, and `[workspace.package]`.
+
+    Order: an explicit `[package]` value wins; `edition.workspace = true` (dotted or inline-table form) and
+    virtual workspace manifests (no `[package]` at all) inherit from `[workspace.package]`; only a manifest
+    where neither section exists falls back to a whole-file scan.
+    """
+    pattern = re.compile(TOML_STRING_KEY.format(re.escape(key)))
+    direct = _toml_string_key(pkg_body, pattern)
+    if direct:
+        return direct
+    escaped = re.escape(key)
+    inherits = bool(
+        re.search(rf"(?m)^[ \t]*{escaped}[ \t]*\.[ \t]*workspace[ \t]*=[ \t]*true\b", pkg_body or "")
+        or re.search(
+            rf"(?m)^[ \t]*{escaped}[ \t]*=[ \t]*\{{[^}}]*\bworkspace[ \t]*=[ \t]*true\b", pkg_body or ""
+        )
+    )
+    if inherits or not (pkg_body or "").strip():
+        inherited = _toml_string_key(ws_body, pattern)
+        if inherited:
+            return inherited
+    if (pkg_body or "").strip() or (ws_body or "").strip():
+        return ""
+    return _toml_string_key(cargo_text, pattern)
 
 
 def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
@@ -300,16 +323,16 @@ def detect_stack_versions(worktree_root: str = ".") -> dict[str, str]:
         versions["python"] = py_version
 
     cargo = _read_text(os.path.join(worktree_root, "Cargo.toml"))
-    # `rust-version` (compiler MSRV) and `edition` are independent: keep both so an `edition = "2021"`
-    # line appearing before `rust-version = "1.82"` never drops the compiler constraint.
-    # `[package]` / `[workspace.package]` own the real keys, so a scratch section is searched second.
-    cargo_pkg = _cargo_package_sections(cargo)
-    rust_version = _toml_string_key(cargo_pkg, CARGO_RUST_VERSION_RE) or _toml_string_key(
-        cargo, CARGO_RUST_VERSION_RE
-    )
+    # `rust-version` (compiler MSRV) and `edition` are resolved independently, so an `edition = "2021"`
+    # line before `rust-version = "1.82"` never drops the compiler constraint. `[package]` is read before
+    # `[workspace.package]`, so `edition.workspace = true` inherits the real value instead of resolving to
+    # the literal `true` (which `safe_version` would reject as a non-version).
+    cargo_pkg = _toml_section_body(cargo, "package")
+    cargo_ws = _toml_section_body(cargo, "workspace.package")
+    rust_version = _resolve_cargo_key(cargo, cargo_pkg, cargo_ws, "rust-version")
     if rust_version:
         versions["rust"] = rust_version
-    rust_edition = _toml_string_key(cargo_pkg, CARGO_EDITION_RE) or _toml_string_key(cargo, CARGO_EDITION_RE)
+    rust_edition = _resolve_cargo_key(cargo, cargo_pkg, cargo_ws, "edition")
     if rust_edition:
         versions["rust-edition"] = rust_edition
     return versions
@@ -435,24 +458,36 @@ def parse_instructions_frontmatter(text: str) -> tuple[list[str], str, str]:
 
 
 RULE_IMPORT_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9_./-]+\.(?:md|mdc|txt))\b")
-RULE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+# GFM fences may be indented by at most 3 spaces; a closing fence repeats the opening character at least
+# as many times and carries nothing but trailing spaces, and a backtick fence may not quote a backtick in
+# its info string.
+RULE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+RULE_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 
 
 def _rule_import_refs(text: str) -> list[str]:
-    """Return `@path/*.md` reference targets found outside fenced code blocks."""
+    """Return `@path/*.md` reference targets found outside fenced code blocks.
+
+    The open fence keeps its character and length, so a ``` run nested inside a ````-delimited block can
+    neither close the block nor re-enable `@path` imports, and 4-space-indented backticks are plain text.
+    """
     refs: list[str] = []
-    fence = ""
+    open_fence: tuple[str, int] | None = None
     for ln in (text or "").splitlines():
-        m = RULE_FENCE_RE.match(ln)
-        if m:
-            mark = m.group(1)[0]
-            if not fence:
-                fence = mark
-            elif fence == mark:
-                fence = ""
+        if open_fence is not None:
+            m_close = RULE_FENCE_CLOSE_RE.match(ln)
+            if m_close:
+                marker = m_close.group(1)
+                if marker[0] == open_fence[0] and len(marker) >= open_fence[1]:
+                    open_fence = None
             continue
-        if not fence:
-            refs.extend(RULE_IMPORT_RE.findall(ln))
+        m_open = RULE_FENCE_OPEN_RE.match(ln)
+        if m_open:
+            marker = m_open.group(1)
+            if marker[0] != "`" or "`" not in m_open.group(2):
+                open_fence = (marker[0], len(marker))
+            continue
+        refs.extend(RULE_IMPORT_RE.findall(ln))
     return refs
 
 
@@ -819,26 +854,88 @@ def language_micro_rules(paths: list[str], worktree_root: str = ".") -> list[str
 
 HUNK_NEW_LINE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
+_C_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{1,3})")
+_GIT_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+}
+
+
+def unquote_git_path(raw: str) -> str:
+    """Decode a git C-style quoted path (`"b/src/A \\342\\200\\224 B.py"`) with the standard library only.
+
+    `git diff` wraps any path holding non-ASCII or special characters in double quotes and escapes each
+    non-printable **byte** as octal, so the escapes must be decoded byte-wise (they are UTF-8 sequences,
+    not code points) before the path can be matched against repo-relative paths.
+    """
+    text = (raw or "").strip()
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return text
+    body = text[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8", "surrogateescape"))
+            i += 1
+            continue
+        if i + 1 >= len(body):
+            out.extend(b"\\")
+            break
+        nxt = body[i + 1]
+        if nxt in "01234567":
+            m = _C_OCTAL_ESCAPE_RE.match(body, i)
+            if m:
+                out.append(int(m.group(1), 8) & 0xFF)
+                i = m.end()
+                continue
+        out.extend(_GIT_C_ESCAPES.get(nxt, nxt).encode("utf-8", "surrogateescape"))
+        i += 2
+    return out.decode("utf-8", "surrogateescape")
+
+
+def _strip_diff_side_prefix(raw_header_path: str, prefix: str) -> str:
+    """Return the repo-relative path of a `--- ` / `+++ ` header (`""` for `/dev/null`)."""
+    path = unquote_git_path((raw_header_path or "").split("\t", 1)[0].strip())
+    if not path or path == "/dev/null":
+        return ""
+    if prefix and path.startswith(prefix):
+        return path[len(prefix) :]
+    return path
+
 
 def _iter_diff_changes(diff_text: str):
     """Yield `(path, sign, code)` for added/removed lines of non-ignored, non-test files.
 
     `in_hunk` keeps file headers (`+++ b/...`) apart from added hunk content: inside a hunk every line
-    starting with `+` is content, including a `+++ text` continuation of a multiline string.
+    starting with `+` is content, including a `+++ text` continuation of a multiline string. A deleted
+    file (`--- a/src/api.py` + `+++ /dev/null`) keeps the old path, so removed public signatures are still
+    reported, and git-quoted headers (`"b/src/A \\342\\200\\224 B.py"`) are unquoted before matching.
     """
     cur_path = ""
+    old_path = ""
     in_hunk = False
     for raw in (diff_text or "").splitlines():
         if raw.startswith("diff --git "):
+            old_path = ""
             cur_path = ""
             in_hunk = False
             continue
         if not in_hunk:
             if raw.startswith("--- "):
+                old_path = _strip_diff_side_prefix(raw[4:], "a/")
                 continue
             if raw.startswith("+++ "):
-                p = raw[4:].split("\t", 1)[0].strip()
-                cur_path = p[2:] if p.startswith("b/") else ""
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = new_p if new_p else old_path
                 if cur_path and (is_ignored_path(cur_path) or _is_test_path(cur_path)):
                     cur_path = ""
                 continue
@@ -874,12 +971,24 @@ DDL_DESTRUCTIVE_SQL_RE = re.compile(
 # Non-`.sql` migrations (`.py`/`.ts`/`.rb`/`.go`) only run the stricter spellings, and only on text that
 # is actually handed to a migration/SQL API, so `"""Truncate an oversized comment body."""` is never DDL.
 DDL_DESTRUCTIVE_CODE_RE = re.compile(r"\bDROP\s+(?:TABLE|COLUMN)\b|\bTRUNCATE\s+TABLE\b", re.I)
+# Only SQL that is really passed to a migration/SQL API is inspected: the argument must be a
+# triple-quoted or single/double-quoted string, so a docstring, a log message, or a bare identifier is
+# never treated as executed DDL.
+_TRIPLE_DQ = '"' * 3
+_TRIPLE_SQ = "'" * 3
 SQL_STRING_CALL_RE = re.compile(
-    r"(?:execute|run_sql|runsql|RunSQL|raw|sql)\s*\(\s*[rRuUfFbB]*[\"']{1,3}([^\"']+)", re.I
-)
-SQL_INLINE_STMT_RE = re.compile(
-    r"\bALTER\s+TABLE\b|\bDROP\s+(?:TABLE|COLUMN)\b|\bTRUNCATE\s+TABLE\b"
-    r"|\bCREATE\s+(?:UNIQUE\s+)?INDEX\b"
+    r"(?:execute|run_sql|RunSQL|raw|sql)\s*\(\s*[rRuUfFbB]*(?:"
+    + _TRIPLE_DQ
+    + r"([\s\S]*?)"
+    + _TRIPLE_DQ
+    + r"|"
+    + _TRIPLE_SQ
+    + r"([\s\S]*?)"
+    + _TRIPLE_SQ
+    + r'|"((?:[^"\\]|\\.)*)"'
+    + r"|'((?:[^'\\]|\\.)*)'"
+    + r")",
+    re.I,
 )
 # Statement-bounded DDL probes: every pattern below is linear, so no `[^;]*`-style chaining (which
 # backtracks quadratically on 100KB minified SQL) can ever run.
@@ -939,13 +1048,13 @@ def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
         destructive = destructive_re.search(flat)
         if destructive:
             return destructive.group(0)
-        if (
-            DDL_ALTER_TABLE_RE.search(flat)
-            and DDL_ADD_RE.search(flat)
-            and DDL_NOT_NULL_RE.search(flat)
-            and not DDL_DEFAULT_RE.search(flat)
-        ):
-            return flat
+        if DDL_ALTER_TABLE_RE.search(flat):
+            # Checked per `ADD` clause: `ALTER TABLE t ADD COLUMN a int, ADD COLUMN b text NOT NULL`
+            # only needs a `DEFAULT` on the clause that actually adds the `NOT NULL` column.
+            clauses = DDL_ADD_RE.split(flat)[1:]
+            for clause in clauses:
+                if DDL_NOT_NULL_RE.search(clause) and not DDL_DEFAULT_RE.search(clause):
+                    return "ALTER TABLE … NOT NULL without DEFAULT"
         index_hit = DDL_INDEX_RE.search(flat)
         if index_hit and not DDL_CONCURRENTLY_RE.search(flat):
             return index_hit.group(0)
@@ -958,24 +1067,87 @@ def _ddl_statement_hit(code: str, path: str) -> str:
     Only SQL/migration paths are scanned, so English docstrings ("Truncate an oversized comment
     body...") and Markdown (`CHANGELOG.md`) can never trigger a false DDL warning. `.sql` files are
     SQL end to end; non-`.sql` migrations (`alembic/versions/*.py`, `prisma/migrations/*.ts`,
-    `db/migrate/*.rb`, `.go`) are only scanned for SQL handed to a migration/SQL API or written
-    inside a string literal, so bare English words in prose never count as executed DDL.
+    `db/migrate/*.rb`, `.go`) are only scanned for SQL handed to a migration/SQL API, so prose in a
+    docstring, a log line, or a `CREATE INDEX CONCURRENTLY` string is never reclassified.
     """
     if not MIGRATION_PATH_RE.search(path):
         return ""
     snippet = code[:DDL_SCAN_CHARS]
     if path.lower().endswith(".sql"):
         return _sql_ddl_hit(snippet, sql_file=True)
-    for payload in SQL_STRING_CALL_RE.findall(snippet):
+    for match in SQL_STRING_CALL_RE.finditer(snippet):
+        payload = next((group for group in match.groups() if group), "")
         hit = _sql_ddl_hit(payload, sql_file=False)
         if hit:
             return hit
-    for m in SQL_INLINE_STMT_RE.finditer(snippet):
-        # Only a keyword that sits inside a quoted literal on this line is executed SQL.
-        prefix = snippet[: m.start()]
-        if '"' in prefix or "'" in prefix:
-            return m.group(0)
     return ""
+
+
+def _scan_sql_hunk_ddl(diff_text: str) -> dict[str, str]:
+    """Return `{path: hit}` for multi-line `.sql` DDL statements overlapping an added hunk line.
+
+    Line-at-a-time scanning misses `ALTER TABLE users\n  ADD COLUMN plan text NOT NULL;`, so hunk
+    content is accumulated into `;`-terminated statements (bounded by `DDL_SCAN_CHARS`, `--` comments
+    skipped). `stmt_has_add` gates the probe: a statement built purely from unchanged context lines is
+    never reported, so a pre-existing lock-prone statement above the diff stays silent.
+    """
+    hits: dict[str, str] = {}
+    cur_path = ""
+    in_hunk = False
+    buf: list[str] = []
+    size = 0
+    stmt_has_add = False
+
+    def _flush() -> None:
+        nonlocal buf, size, stmt_has_add
+        if stmt_has_add and cur_path and cur_path not in hits:
+            hit = _sql_ddl_hit("\n".join(buf), sql_file=True)
+            if hit:
+                hits[cur_path] = hit
+        buf = []
+        size = 0
+        stmt_has_add = False
+
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("diff --git "):
+            _flush()
+            cur_path = ""
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if raw.startswith("--- "):
+                continue
+            if raw.startswith("+++ "):
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = new_p if new_p.lower().endswith(".sql") and not is_ignored_path(new_p) else ""
+                continue
+            if HUNK_NEW_LINE_RE.match(raw):
+                in_hunk = True
+            continue
+        if raw.startswith("@@"):
+            _flush()
+            continue
+        if not cur_path or raw.startswith("\\") or raw.startswith("-") or raw[:1] not in ("+", " "):
+            continue
+        added = raw.startswith("+")
+        text = raw[1:]
+        if not text.strip() or text.strip().startswith("--"):
+            continue
+        segments = text.split(";")
+        for idx, segment in enumerate(segments):
+            if segment.strip():
+                buf.append(segment)
+                size += len(segment)
+                if added:
+                    stmt_has_add = True
+            if idx < len(segments) - 1:
+                _flush()
+            elif size > DDL_SCAN_CHARS:
+                buf = []
+                size = 0
+                stmt_has_add = False
+    _flush()
+    return hits
 
 
 def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
@@ -998,6 +1170,7 @@ def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
 
     removed_env: dict[str, dict[str, str]] = {}
     kept_env: dict[str, set[str]] = {}
+    ddl_paths: set[str] = set()
     for path, sign, code in _iter_diff_changes(diff_text):
         m = ENV_FALLBACK_RE.search(code)
         key = next((g for g in (m.groups() if m else ()) if g), "")
@@ -1011,12 +1184,25 @@ def scan_deterministic_risks(diff_text: str, max_items: int = 10) -> list[str]:
         snippet = code[:200].strip().replace("`", "'")
         ddl_hit = _ddl_statement_hit(code, path)
         if ddl_hit:
+            ddl_paths.add(path)
             risks.append(
                 f"- `{path}`: destructive or lock-prone DDL detected (`{ddl_hit[:60]}` in `{snippet[:70]}`) "
                 "— verify rollout safety and idempotency."
             )
             if len(risks) >= max_items:
                 return risks
+
+    # Multi-line `.sql` statements (`ALTER TABLE users\n  ADD COLUMN …  NOT NULL;`) are invisible to the
+    # line-at-a-time pass above; a path that already reported a statement keeps its single risk entry.
+    for path, ddl_hit in _scan_sql_hunk_ddl(diff_text).items():
+        if path in ddl_paths:
+            continue
+        risks.append(
+            f"- `{path}`: destructive or lock-prone DDL detected (`{ddl_hit[:60]}`) — verify rollout safety "
+            "and idempotency."
+        )
+        if len(risks) >= max_items:
+            return risks
 
     for path, keys in removed_env.items():
         for key, snippet in keys.items():
@@ -1224,7 +1410,7 @@ PUSHBACK_CUE_RE = re.compile(
     r"|cố tình|chủ đích|không phải lỗi|không cần",
     re.IGNORECASE,
 )
-FIXED_ACK_RE = re.compile(r"^(?:fixed\s+in\b|pushed\s+`|addressed\s+in\b|done\b)", re.IGNORECASE)
+FIXED_ACK_RE = re.compile(r"\b(?:fixed\s+in\b|pushed\s+`|addressed\s+in\b)", re.IGNORECASE)
 CHANGED_SYMBOL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"),
     re.compile(r"^\s*export\s+const\s+([A-Za-z_][A-Za-z0-9_]{3,})\s*=\s*(?:async\s*)?\("),
@@ -1288,21 +1474,28 @@ def extract_changed_symbols(
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
     cur_path = ""
+    old_path = ""
     new_line = 0
     in_hunk = False
     touched: dict[str, set[int]] = {}
     for raw in diff_text.splitlines():
         if raw.startswith("diff --git "):
             cur_path = ""
+            old_path = ""
             new_line = 0
             in_hunk = False
             continue
         if not in_hunk:
-            # File headers are never content: `+++ b/...` names the file, and `---`/`+++` are skipped.
-            if raw.startswith("+++ b/"):
-                cur_path = raw[6:].strip()
+            # File headers are never content: `---`/`+++` name the file, and only a non-`/dev/null`
+            # `+++` side sets the new path (a deleted file keeps its old path so removed symbols count).
+            if raw.startswith("--- "):
+                old_path = _strip_diff_side_prefix(raw[4:], "a/")
                 continue
-            if raw in ("---", "+++") or raw.startswith(("--- ", "+++ ")):
+            if raw.startswith("+++ "):
+                new_p = _strip_diff_side_prefix(raw[4:], "b/")
+                cur_path = new_p if new_p else old_path
+                continue
+            if raw in ("---", "+++"):
                 continue
             hunk_m = HUNK_NEW_LINE_RE.match(raw)
             if hunk_m:
@@ -1440,16 +1633,18 @@ def build_downstream_caller_map(
 
 
 def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None = None, max_items: int = 12) -> list[str]:
-    """Extract concise team learnings from closed/merged PR Huggy threads that received 👎, maintainer
-    pushback, or an implicit dismissal (thread resolved and PR merged with the flagged line untouched)."""
+    """Extract concise team learnings from closed/merged PR Huggy threads that received 👎 or maintainer pushback.
+
+    Only explicit signals count: a 👎 reaction or a maintainer reply carrying a pushback cue. GitHub's
+    `isOutdated` says nothing about whether a fix landed in a caller file, so a resolved-but-not-outdated
+    thread is never read as an implicit dismissal.
+    """
     explicit: list[str] = []
     explicit_seen: set[str] = set()
-    implicit_raw: list[tuple[str, str]] = []
     for pr_node in pr_nodes or []:
         if not pr_node or pr_node.get("number") == current_pr:
             continue
         pr_num = pr_node.get("number")
-        merged = (pr_node.get("state") or "").upper() == "MERGED"
         threads = ((pr_node.get("reviewThreads") or {}).get("nodes")) or []
         for t in threads:
             if not t:
@@ -1463,11 +1658,6 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
                 continue
             downvotes = int(((first.get("reactions") or {}).get("totalCount")) or 0)
             human_pushback = ""
-            # A thread resolved *and* explicitly acknowledged ("Fixed in `sha`" / bot "Pushed `sha`")
-            # was addressed, so it is never an implicit wontfix signal.
-            acknowledged = any(
-                FIXED_ACK_RE.match(clean_body(r.get("body") or "", limit=220).strip()) for r in c_nodes[1:]
-            )
             for reply in c_nodes[1:]:
                 r_author = (reply.get("author") or {})
                 r_login = (r_author.get("login") or "").lower()
@@ -1477,21 +1667,17 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
                 if r_assoc and r_assoc not in {"OWNER", "MEMBER", "COLLABORATOR"}:
                     continue
                 r_body = clean_body(redact_sensitive_tokens(reply.get("body") or ""), limit=220).strip()
-                if not r_body or FIXED_ACK_RE.match(r_body) or r_body.startswith(("@huggy", "@pi", "/")):
+                # A mid-sentence acknowledgment (`Good catch — fixed in abc123`) is still an acknowledgment.
+                if (
+                    not r_body
+                    or (FIXED_ACK_RE.search(r_body) and not PUSHBACK_CUE_RE.search(r_body))
+                    or r_body.startswith(("@huggy", "@pi", "/"))
+                ):
                     continue
                 if PUSHBACK_CUE_RE.search(r_body):
                     human_pushback = f"@{r_author.get('login')}: {r_body}"
                     break
-            # Merged with the thread resolved while the flagged line stayed untouched => implicit wontfix.
-            implicit_dismiss = (
-                not human_pushback
-                and not acknowledged
-                and downvotes <= 0
-                and merged
-                and t.get("isResolved") is True
-                and t.get("isOutdated") is False
-            )
-            if downvotes <= 0 and not human_pushback and not implicit_dismiss:
+            if downvotes <= 0 and not human_pushback:
                 continue
             # Redact before the 180-char clean and the 140-char head slice so no partial token escapes.
             cleaned_finding = clean_body(redact_sensitive_tokens(first_body), limit=180).splitlines()
@@ -1500,27 +1686,12 @@ def extract_team_learnings_from_prs(pr_nodes: list[dict], current_pr: int | None
             if not dedupe_key:
                 continue
             path = t.get("path") or "repo"
-            if implicit_dismiss:
-                note = "Resolved without code change before merge (implicit wontfix/low-value)"
-                implicit_raw.append((dedupe_key, f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**"))
-                continue
-            # Explicit signals are collected (and deduped) first so the result never depends on PR order.
             if dedupe_key in explicit_seen or len(explicit) >= max_items:
                 continue
             explicit_seen.add(dedupe_key)
             note = human_pushback if human_pushback else "Maintainer reacted 👎 (dismissed as noise/unwanted)"
             explicit.append(f"- `PR #{pr_num}` (`{path}`): {finding_head} → **{note}**")
-    # Explicit human pushback / 👎 always outranks implicit-dismissal signals, whatever the PR order.
-    implicit: list[str] = []
-    implicit_seen: set[str] = set()
-    for dedupe_key, rendered in implicit_raw:
-        if dedupe_key in explicit_seen or dedupe_key in implicit_seen:
-            continue
-        implicit_seen.add(dedupe_key)
-        implicit.append(rendered)
-        if len(implicit) >= 4:
-            break
-    return (explicit + implicit)[:max_items]
+    return explicit[:max_items]
 
 
 def fetch_repo_team_learnings(
@@ -1947,15 +2118,9 @@ def format_pr_context(
             if (start_l and end_l and start_l != end_l)
             else (f"`{path}:{end_l}`" if end_l else f"`{path}`")
         )
+        # Neutral label: `isOutdated` only means "the flagged line moved", never "no fix landed" (a fix
+        # often lands in the caller file), so a resolved thread is never called a dismissal here.
         flags = ["RESOLVED" if t.get("isResolved") else "OPEN"]
-        if t.get("isResolved") and not t.get("isOutdated"):
-            acked = any(
-                FIXED_ACK_RE.match(redact_sensitive_tokens(clean_body(c.get("body") or "", limit=220)).strip())
-                for c in c_nodes[1:]
-                if c
-            )
-            if not acked:
-                flags = ["RESOLVED — code unchanged (likely dismissed)"]
         if t.get("isOutdated"):
             flags.append("outdated")
         status_str = ", ".join(flags)

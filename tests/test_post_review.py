@@ -2234,7 +2234,8 @@ const count = 1;
         )
         ddl_risks = "\n".join(fetch_pr_context.scan_deterministic_risks(ddl_diff))
         self.assertIn("`DROP TABLE`", ddl_risks)
-        self.assertIn("`ALTER TABLE users ADD COLUMN plan text NOT NULL`", ddl_risks)
+        # The DDL label names the hazard, not the raw statement (statement text stays in the snippet).
+        self.assertIn("`ALTER TABLE … NOT NULL without DEFAULT`", ddl_risks)
         self.assertIn("`CREATE INDEX`", ddl_risks)
         concurrent_diff = ddl_diff.replace(
             "+CREATE INDEX users_email_idx", "+CREATE INDEX CONCURRENTLY users_email_idx"
@@ -2461,7 +2462,8 @@ const count = 1;
 
         bot = {"author": {"__typename": "Bot", "login": "github-actions[bot]"}, "authorAssociation": "NONE"}
         history = [
-            # Implicit dismissal: merged + resolved + not outdated + no reply at all.
+            # Merged + resolved + NOT outdated + no reply and no 👎: still NOT mined. GitHub's `isOutdated`
+            # only means the flagged line moved, never "no fix landed" (the fix may live in a caller file).
             pr_node(501, [thread("src/a.ts", [dict(bot, body="<!-- pi id=aaa111 -->\n**Guard null**")])]),
             # Explicitly acknowledged by the bot push => addressed, never a wontfix learning.
             pr_node(
@@ -2473,7 +2475,7 @@ const count = 1;
                     )
                 ],
             ),
-            # Explicitly acknowledged by a maintainer => addressed.
+            # Explicitly acknowledged by a maintainer => addressed (nothing to learn from it).
             pr_node(
                 503,
                 [
@@ -2482,6 +2484,23 @@ const count = 1;
                         [
                             dict(bot, body="<!-- pi id=ccc333 -->\n**Add retry**"),
                             {"author": {"login": "maintainer"}, "authorAssociation": "MEMBER", "body": "Fixed in `abc1234`: added retries."},
+                        ],
+                    )
+                ],
+            ),
+            # Mid-sentence acknowledgment (`Good catch — fixed in ...`) is an acknowledgment, not pushback.
+            pr_node(
+                509,
+                [
+                    thread(
+                        "src/j.ts",
+                        [
+                            dict(bot, body="<!-- pi id=999888 -->\n**Dedupe the cache key**"),
+                            {
+                                "author": {"login": "reviewer"},
+                                "authorAssociation": "COLLABORATOR",
+                                "body": "Good catch — fixed in abc123",
+                            },
                         ],
                     )
                 ],
@@ -2503,26 +2522,48 @@ const count = 1;
                     )
                 ],
             ),
-            # Unmerged PR => no implicit dismissal.
+            # Unmerged PR with no explicit signal => nothing to learn.
             pr_node(505, [thread("src/e.ts", [dict(bot, body="<!-- pi id=eee555 -->\n**Late nit**")])], state="CLOSED"),
             # Outdated thread => superseded draft, not a dismissal.
             pr_node(506, [thread("src/f.ts", [dict(bot, body="<!-- pi id=fff666 -->\n**Old nit**")], outdated=True)]),
             # The PR currently under review is skipped entirely.
             pr_node(507, [thread("src/g.ts", [dict(bot, body="<!-- pi id=999777 -->\n**Self nit**")])]),
+            # Explicit 👎 reaction => mined as a dismissal signal.
+            pr_node(
+                508,
+                [
+                    thread(
+                        "src/h.ts",
+                        [
+                            dict(
+                                bot,
+                                body="<!-- pi id=888888 -->\n**Warm up the pool**",
+                                reactions={"totalCount": 2},
+                            )
+                        ],
+                    )
+                ],
+            ),
         ]
         learnings = fetch_pr_context.extract_team_learnings_from_prs(history, current_pr=507)
+        # ONLY the two explicit signals are mined; the merged/resolved/not-outdated thread is not.
         self.assertEqual(len(learnings), 2)
-        self.assertIn("PR #504", learnings[0])  # explicit pushback outranks implicit signals
+        self.assertIn("PR #504", learnings[0])  # explicit maintainer pushback
         self.assertIn("Intentional by design", learnings[0])
         self.assertNotIn("AIza", "\n".join(learnings))
-        self.assertIn("PR #501", learnings[1])
-        self.assertIn("implicit wontfix/low-value", learnings[1])
+        self.assertIn("PR #508", learnings[1])  # explicit 👎 reaction
+        self.assertIn("👎", learnings[1])
         joined = "\n".join(learnings)
-        for skipped in ("PR #502", "PR #503", "PR #505", "PR #506", "PR #507"):
+        # #501 (resolved, merged, not outdated, no reply/👎), #502/#509 (acknowledgments, incl. the
+        # mid-sentence `Good catch — fixed in abc123`), #505/#506 (unmerged / outdated) learn nothing.
+        for skipped in ("PR #501", "PR #502", "PR #503", "PR #505", "PR #506", "PR #507", "PR #509"):
             self.assertNotIn(skipped, joined)
+        # The removed implicit-dismissal wording can never reappear.
+        self.assertNotIn("implicit wontfix", joined.lower())
+        self.assertNotIn("likely dismissed", joined.lower())
 
-        # Explicit maintainer pushback outranks an implicit dismissal of the SAME finding title in
-        # either PR order: the dedupe must not depend on which PR happens to be walked first.
+        # An implicit (signal-free) thread of the SAME title never competes with an explicit pushback
+        # one: whichever PR is walked first, only the explicit learning survives.
         def learnings_pr(number, path, reply=None):
             comments = [dict(bot, body=f"<!-- pi id={number:06d} -->\n**Guard null**")]
             if reply:
@@ -2546,7 +2587,7 @@ const count = 1;
         self.assertIn("PR #602", forward[0])
         self.assertIn("Not a bug", forward[0])
         self.assertNotIn("PR #601", forward[0])
-        self.assertNotIn("implicit wontfix", forward[0])
+        self.assertNotIn("implicit", forward[0].lower())
 
         # AI author family detection from branch prefix, commit trailers, and PR body.
         def pr_data(head="feature/x", body="", commits=(), login="dev"):
@@ -2787,10 +2828,12 @@ const count = 1;
             git_bugfix_history="- `abc1234 fix(auth): stop leaking sessions`",
             static_hints="- `src/a.ts:12` SyntaxError: invalid syntax",
         )
-        self.assertIn("RESOLVED — code unchanged (likely dismissed)", ctx)
-        self.assertIn("`src/a.ts:12` [RESOLVED — code unchanged (likely dismissed)]", ctx)
+        # Neutral contract: a resolved thread whose flagged line did not move (`isOutdated == False`) is
+        # NEVER labeled a dismissal — the fix may have landed in a caller file this thread never touched.
+        self.assertIn("`src/a.ts:12` [RESOLVED]", ctx)
         self.assertIn("`src/b.ts:20` [RESOLVED]", ctx)
-        self.assertNotIn("`src/b.ts:20` [RESOLVED — code unchanged", ctx)
+        self.assertNotIn("RESOLVED — code unchanged", ctx)
+        self.assertNotIn("likely dismissed", ctx)
         self.assertIn("### Recent Bugfix & Revert History on Touched Files", ctx)
         self.assertIn("abc1234 fix(auth): stop leaking sessions", ctx)
         self.assertIn("### Static Analysis & Syntax Hints (Verify in Context — Never Copy Blindly)", ctx)
@@ -2905,8 +2948,8 @@ const count = 1;
         for leaked in ("GH_TOKEN", "GITHUB_TOKEN", "PI_API_KEY", "OPENCODE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "PI_GCP_CREDENTIALS_JSON"):
             self.assertNotIn(leaked, scrubbed)
 
-        # 2. Python syntax is validated in-process with `ast.parse`: line 2 is reported and ZERO
-        #    `py_compile`/ruff subprocesses are ever spawned.
+        # 2. Python syntax is validated in-process with `compile(..., "exec", dont_inherit=True)`: line 2
+        #    is reported and ZERO `py_compile`/ruff subprocesses are ever spawned.
         syntax_diff = (
             "diff --git a/src/bad.py b/src/bad.py\n"
             "+++ b/src/bad.py\n"
@@ -2932,7 +2975,7 @@ const count = 1;
         self.assertTrue(hints.startswith("- `src/bad.py:2` SyntaxError: "), hints)
         self.assertNotIn("far-away", hints)
 
-        # 3. Real `ast.parse` run: valid files leave no `__pycache__` behind and no hint.
+        # 3. Real `compile(..., dont_inherit=True)` run: valid files leave no `__pycache__` behind and no hint.
         with tempfile.TemporaryDirectory() as tmp:
             pkg = pathlib.Path(tmp) / "pkg"
             pkg.mkdir()
@@ -2949,8 +2992,8 @@ const count = 1;
                 )
             self.assertFalse((pkg / "__pycache__").exists())
 
-        # 3b. `compile()` catches compile-time-only errors that `ast.parse` happily accepts: a top-level
-        #     `return 42` parses fine but is a `SyntaxError` at byte-compile time.
+        # 3b. `compile(..., dont_inherit=True)` also catches compile-time-only errors that a pure parse
+        #     accepts: a top-level `return 42` parses fine but is a `SyntaxError` at byte-compile time.
         compile_only_diff = (
             "diff --git a/src/toplevel.py b/src/toplevel.py\n"
             "+++ b/src/toplevel.py\n"
@@ -3084,7 +3127,7 @@ const count = 1;
         self.assertFalse(os.path.exists(child_env.get("HOME") or "/nonexistent"))
 
         # 5. A live credential in the parent refuses EVERY external probe (0 subprocesses), while the
-        #    in-process `ast.parse` still surfaces syntax hints safely.
+        #    in-process `compile(..., dont_inherit=True)` still surfaces syntax hints safely.
         for credential in ("PI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"):
             gate_calls: list[list[str]] = []
 
@@ -3608,8 +3651,10 @@ const count = 1;
                 "+CREATE INDEX users_email_idx ON users (email);\n"
             )
         )
-        self.assertIn("ALTER TABLE users ADD COLUMN plan text NOT NULL", not_null_risks)
+        self.assertIn("ALTER TABLE … NOT NULL without DEFAULT", not_null_risks)
         self.assertNotIn("note text", not_null_risks)
+        # Only the `NOT NULL` clause without its own `DEFAULT` reports; the safe clause stays silent.
+        self.assertEqual(not_null_risks.count("NOT NULL without DEFAULT"), 1)
         self.assertIn("`CREATE INDEX`", not_null_risks)
 
         # 2b. Non-`.sql` migrations only count DDL handed to a migration/SQL API, so an English
@@ -3633,7 +3678,7 @@ const count = 1;
         )
         executed_risks = "\n".join(fetch_pr_context.scan_deterministic_risks(executed_ddl_diff))
         self.assertIn("lock-prone DDL detected", executed_risks)
-        self.assertIn("`ALTER TABLE users ADD COLUMN plan text NOT NULL`", executed_risks)
+        self.assertIn("`ALTER TABLE … NOT NULL without DEFAULT`", executed_risks)
 
         # 3. Truncation closes nested `<details>` + open fences and never exceeds `max_chars`.
         nested = (
@@ -4323,7 +4368,18 @@ const count = 1;
         self.assertIn("trap cleanup_hints EXIT", action_text)
         self.assertEqual(action_text.count("trap cleanup_hints EXIT"), 2)
         self.assertEqual(action_text.count('lint_ws=$(mktemp -d /tmp/huggy-lint-ws.XXXXXX)'), 2)
-        self.assertEqual(action_text.count('rm -rf "$lint_ws"'), 2)
+        # `cleanup_hints` removes the lint workspace with an unprivileged `sudo -n rm` first and falls
+        # back to a plain `rm`, so each of the 2 steps contributes two `rm -rf "$lint_ws"` matches.
+        self.assertEqual(action_text.count('rm -rf "$lint_ws"'), 4)
+        self.assertEqual(
+            action_text.count(
+                'sudo -n rm -rf "$lint_ws" 2>/dev/null || rm -rf "$lint_ws" 2>/dev/null || true'
+            ),
+            2,
+        )
+        # Group/other permissions are read+traverse only (never world-readable `a+rX`).
+        self.assertEqual(action_text.count('chmod -R u+rwX,g+rX,o-rwx "$lint_ws"'), 2)
+        self.assertNotIn("a+rX", action_text)
         self.assertNotIn("$HOME\" \"$(dirname", action_text)
         pristine_rm = 'rm -rf "$RUNNER_TEMP/pi-action" "$RUNNER_TEMP/pi-action-pristine"'
         segments = action_text.split(pristine_rm)
@@ -4420,7 +4476,9 @@ const count = 1;
         self.assertEqual(len(summary), 2)
         self.assertEqual(summary[0], "- `src/a.ts:12` [RESOLVED]: **Guard null**")
         self.assertNotIn("dismissed", summary[0])
-        self.assertIn("[RESOLVED — code unchanged / dismissed]", summary[1])
+        # No ack and no explicit pushback => still neutral `[RESOLVED]`, never "dismissed".
+        self.assertEqual(summary[1], "- `src/b.ts:9` [RESOLVED]: **Rename helper**")
+        self.assertNotIn("dismissed", summary[1])
 
         # 2. A Judge answer that omits a candidate's decision marks the whole run as partial coverage:
         #    the decided candidate keeps its real confidence, the omitted one is demoted to `low` with a
@@ -4494,6 +4552,543 @@ const count = 1;
         self.assertIsNone(by_path["src/beta.ts"]["confidence"])
         # `null` (never a fabricated 70) reaches the JSON consumers.
         self.assertEqual(raw_summary.count('"confidence": null'), 1)
+
+    def test_v123_git_bugfix_history_pins_replacement_char_for_latin1(self):
+        """CR #17: a latin-1 commit subject decodes to U+FFFD, never aborting the context build."""
+        import subprocess
+        import tempfile
+
+        old_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                def git(*args):
+                    return subprocess.run(
+                        ["git", *args], cwd=tmp, check=True, capture_output=True, text=True
+                    )
+
+                git("init", "-q")
+                # Force git to emit the commit subject as RAW latin-1 bytes, so the UTF-8 decode in
+                # `fetch_git_bugfix_history` must fall back to `errors="replace"` (U+FFFD).
+                git("config", "i18n.commitEncoding", "ISO-8859-1")
+                git("config", "i18n.logOutputEncoding", "ISO-8859-1")
+                pathlib.Path(tmp, "worker.py").write_text("VALUE = 1\n", encoding="utf-8")
+                git("add", "worker.py")
+                message_path = pathlib.Path(tmp, "message.txt")
+                message_path.write_bytes("fix: caf\xe9 race in worker\n".encode("latin-1"))
+                subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-qF",
+                        str(message_path),
+                    ],
+                    cwd=tmp,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                os.chdir(tmp)
+                latin1_history = fetch_pr_context.fetch_git_bugfix_history(
+                    ["worker.py"], base_ref="HEAD"
+                )
+                os.chdir(old_cwd)
+            # Exactly one replacement character: no crash, no mojibake, no partial line.
+            self.assertIn("fix: caf\ufffd race in worker", latin1_history)
+            self.assertIsInstance(latin1_history, str)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_v123_action_judge_banner_scan_is_header_only(self):
+        """CR #18: the Judge banner is decided by the HEADER, so a quoted body line can't suppress it."""
+        import textwrap
+        import tempfile
+        from unittest import mock
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        action_text = (repo_root / "action.yml").read_text(encoding="utf-8")
+        step_at = action_text.index("name: Publish inline review and sticky summary")
+        open_marker = "python3 -c '\n"
+        body_start = action_text.index(open_marker, step_at) + len(open_marker)
+        body_end = action_text.index("\n        '\n", body_start)
+        snippet = textwrap.dedent(action_text[body_start:body_end])
+        self.assertIn("header_lines", snippet)
+        self.assertIn("Judge pass interrupted", snippet)
+
+        def run_banner_scan(review_md: str) -> str:
+            import gc
+            import warnings
+
+            with tempfile.TemporaryDirectory() as tmp:
+                pathlib.Path(tmp, "review.md").write_text(review_md, encoding="utf-8")
+                with mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
+                    # The step snippet opens the file read-then-write without `with` (CPython closes each
+                    # handle at the end of its statement), so its GC-time ResourceWarning is silenced here
+                    # to keep the suite clean under `-W error`.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", ResourceWarning)
+                        exec(
+                            compile(snippet, "<action.yml banner scan>", "exec"),
+                            {"__name__": "__main__"},
+                        )
+                        gc.collect()
+                return pathlib.Path(tmp, "review.md").read_text(encoding="utf-8")
+
+        banner = "> ⚠️ **Judge pass interrupted (partial coverage):**"
+        # A finder quoting the banner inside its finding body must never suppress the real warning.
+        quoted_body = (
+            "## Review by Huggy\n\n"
+            "**Verdict:** needs changes\n"
+            "**Effort:** 3 · **Security:** No issues\n\n"
+            "### `src/a.ts:1` · High · Guard the export\n\n"
+            "Quoted guidance:\n> ⚠️ **Judge pass interrupted (partial coverage):** quoted prose\n"
+        )
+        patched = run_banner_scan(quoted_body)
+        header, sep, body = patched.partition("\n### ")
+        self.assertTrue(sep, patched)
+        self.assertIn(
+            "publishing unverified finder candidates from `--phase find`", header
+        )
+        self.assertIn("quoted prose", body)
+        self.assertNotIn("publishing unverified", body)
+
+        # A banner already in the header is never duplicated.
+        already = (
+            "## Review by Huggy\n\n"
+            "**Verdict:** needs changes\n"
+            "**Effort:** 3 · **Security:** No issues\n"
+            + banner
+            + " real warning\n\n"
+            "### `src/a.ts:1` · High · Guard the export\n\nCallers crash on null.\n"
+        )
+        unchanged = run_banner_scan(already)
+        self.assertEqual(unchanged, already)
+        self.assertEqual(unchanged.count("Judge pass interrupted"), 1)
+
+    def test_v123_ddl_precision_per_clause_and_multiline(self):
+        """Huggy Nit #1/#2 + CR #8-#10: DDL detection names the hazard and never reclassifies prose."""
+        # (a) A docstring, a log line, and an already-`CONCURRENTLY` string executed through a migration
+        #     API are all zero-risk: only SQL handed to a migration/SQL API is inspected.
+        helpers_diff = (
+            "diff --git a/migrations/helpers.py b/migrations/helpers.py\n"
+            "+++ b/migrations/helpers.py\n"
+            "@@ -0,0 +1,3 @@\n"
+            '+    """Rollout: ALTER TABLE users ADD COLUMN plan text NOT NULL."""\n'
+            '+    logger.info("deferring DROP TABLE %s", table)\n'
+            '+    op.execute("CREATE INDEX CONCURRENTLY users_email_idx ON users (email)")\n'
+        )
+        self.assertEqual(fetch_pr_context.scan_deterministic_risks(helpers_diff), [])
+
+        # (b) `NOT NULL` is judged per `ADD` clause, so a safe sibling clause never masks it.
+        per_clause = (
+            "diff --git a/db/0003_plan.sql b/db/0003_plan.sql\n"
+            "+++ b/db/0003_plan.sql\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+ALTER TABLE t ADD COLUMN a int DEFAULT 0, ADD COLUMN b int NOT NULL;\n"
+        )
+        clause_risks = fetch_pr_context.scan_deterministic_risks(per_clause)
+        self.assertEqual(len(clause_risks), 1, clause_risks)
+        self.assertIn("ALTER TABLE … NOT NULL without DEFAULT", clause_risks[0])
+        # The same statement with the `DEFAULT` on the `NOT NULL` clause itself is safe.
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                per_clause.replace(
+                    "ADD COLUMN a int DEFAULT 0, ADD COLUMN b int NOT NULL",
+                    "ADD COLUMN b int NOT NULL DEFAULT 0",
+                )
+            ),
+            [],
+        )
+
+        # (c) A multi-line `.sql` statement is reassembled from the hunk when ANY of its lines is added,
+        #     while a purely unchanged context statement above the diff stays silent.
+        multiline_added = (
+            "diff --git a/db/0004_users.sql b/db/0004_users.sql\n"
+            "+++ b/db/0004_users.sql\n"
+            "@@ -1,0 +1,2 @@\n"
+            "+ALTER TABLE users\n"
+            "+  ADD COLUMN plan text NOT NULL;\n"
+        )
+        multiline_risks = fetch_pr_context.scan_deterministic_risks(multiline_added)
+        self.assertEqual(len(multiline_risks), 1, multiline_risks)
+        self.assertIn("ALTER TABLE … NOT NULL without DEFAULT", multiline_risks[0])
+        # First line as untouched context still reports: the ADD line is what the PR introduces.
+        context_first = (
+            "diff --git a/db/0005_users_ctx.sql b/db/0005_users_ctx.sql\n"
+            "+++ b/db/0005_users_ctx.sql\n"
+            "@@ -1,1 +1,2 @@\n"
+            " ALTER TABLE users\n"
+            "+  ADD COLUMN plan text NOT NULL;\n"
+        )
+        self.assertEqual(len(fetch_pr_context.scan_deterministic_risks(context_first)), 1)
+        # Purely unchanged context (no added line in the statement) is never re-reported.
+        context_only = (
+            "diff --git a/db/0006_legacy.sql b/db/0006_legacy.sql\n"
+            "+++ b/db/0006_legacy.sql\n"
+            "@@ -1,2 +1,3 @@\n"
+            " ALTER TABLE legacy\n"
+            "  ADD COLUMN old text NOT NULL;\n"
+            "+-- unrelated comment\n"
+        )
+        self.assertEqual(fetch_pr_context.scan_deterministic_risks(context_only), [])
+
+    def test_v123_context_parsers_versions_fences_deleted_and_quoted_paths(self):
+        """CR #3-#7: wildcard versions, Cargo inheritance, 4-backtick fences, deleted + quoted paths."""
+        import tempfile
+
+        # CR #3: PEP 440 wildcard prefixes are real specifiers, not prose.
+        for good in ("==3.11.*", "!=3.10.*"):
+            self.assertEqual(fetch_pr_context.safe_version(good), good)
+
+        # CR #4: the root `[package]` edition wins over `[workspace.package]`, and
+        #        `rust-version.workspace = true` inherits the workspace MSRV.
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "Cargo.toml").write_text(
+                '[workspace.package]\nedition = "2024"\nrust-version = "1.81"\n\n'
+                '[package]\nname = "x"\nedition = "2021"\nrust-version.workspace = true\n',
+                encoding="utf-8",
+            )
+            versions = fetch_pr_context.detect_stack_versions(tmp)
+        self.assertEqual(versions.get("rust-edition"), "2021")
+        self.assertEqual(versions.get("rust"), "1.81")
+
+        # CR #5: a 4-backtick fence stays open across an inner ``` line, so `@docs/extra.md` is code and
+        #        never imported; the reference after the closing fence still resolves.
+        fenced = (
+            "# Rules\n\n"
+            "````md\n"
+            "```\n"
+            "@docs/extra.md\n"
+            "````\n\n"
+            "See @docs/real.md for the rest.\n"
+        )
+        self.assertEqual(fetch_pr_context._rule_import_refs(fenced), ["docs/real.md"])
+        base_files = {
+            "AGENTS.md": fenced,
+            "docs/extra.md": "# Fenced import must never be followed\n",
+            "docs/real.md": "# Real import\n",
+        }
+        resolved = fetch_pr_context.collect_scoped_rules(["src/app.ts"], base_files=base_files)
+        self.assertIn("#### `docs/real.md`", resolved)
+        self.assertNotIn("extra.md", resolved)
+        self.assertNotIn("Fenced import must never be followed", resolved)
+
+        # CR #6: a deleted file keeps its old path, so a removed public signature is still a caller risk.
+        deleted = (
+            "diff --git a/src/api.py b/src/api.py\n"
+            "--- a/src/api.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-def public_endpoint(user_id):\n"
+            "-    return user_id\n"
+        )
+        deleted_risks = "\n".join(fetch_pr_context.scan_deterministic_risks(deleted))
+        self.assertIn("`src/api.py`", deleted_risks)
+        self.assertIn("public signature `public_endpoint` was removed", deleted_risks)
+
+        # CR #7: git C-quoted byte escapes decode to the real UTF-8 path in BOTH scanners.
+        quoted = (
+            'diff --git "a/src/A \\342\\200\\224 B.py" "b/src/A \\342\\200\\224 B.py"\n'
+            '--- "a/src/A \\342\\200\\224 B.py"\n'
+            '+++ "b/src/A \\342\\200\\224 B.py"\n'
+            "@@ -1,1 +1,1 @@\n"
+            "-def old_endpoint(user_id):\n"
+            "+def new_endpoint(user_id):\n"
+        )
+        quoted_risks = "\n".join(fetch_pr_context.scan_deterministic_risks(quoted))
+        self.assertIn("`src/A — B.py`", quoted_risks)
+        self.assertIn("public signature `old_endpoint` was removed", quoted_risks)
+        with tempfile.TemporaryDirectory() as tmp:
+            symbols = fetch_pr_context.extract_changed_symbols(quoted, worktree_root=tmp)
+        self.assertEqual(
+            sorted(symbols), [("new_endpoint", "src/A — B.py"), ("old_endpoint", "src/A — B.py")]
+        )
+
+    def test_v123_api_key_env_indirection_blocks_subprocesses(self):
+        """Huggy Nit #3: a custom-named `PI_API_KEY_ENV` secret is a live credential too."""
+        import tempfile
+
+        diff = (
+            "diff --git a/pkg/ok.py b/pkg/ok.py\n"
+            "+++ b/pkg/ok.py\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+VALUE = 1\n"
+        )
+        spawned: list[list[str]] = []
+
+        def gate_runner(cmd, **kwargs):
+            spawned.append(list(cmd))
+            raise AssertionError(f"external probe must be refused: {cmd}")
+
+        with credential_free_env(), no_external_tools():
+            os.environ["PI_API_KEY_ENV"] = "CUSTOM_ORG_SECRET"
+            os.environ["CUSTOM_ORG_SECRET"] = "live"
+            try:
+                self.assertTrue(run_review._has_live_credentials_in_env())
+                with tempfile.TemporaryDirectory() as tmp:
+                    worktree = pathlib.Path(tmp) / "wt"
+                    (worktree / "pkg").mkdir(parents=True)
+                    (worktree / "pkg" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+                    hints = run_review.collect_diff_static_hints(
+                        diff,
+                        ["pkg/ok.py"],
+                        worktree_root=str(worktree),
+                        custom_lint_cmd="echo pkg/ok.py:1: lint warning",
+                        runner=gate_runner,
+                    )
+            finally:
+                os.environ.pop("CUSTOM_ORG_SECRET", None)
+        self.assertEqual(spawned, [])
+        self.assertEqual(hints, "")
+
+    def test_v123_judge_excerpt_budget_hint_boundary_and_json_redaction(self):
+        """CR #12/#13/#14: bounded Judge excerpts, whole-line hint budget, redacted JSON titles."""
+        import io
+        import json
+        import re
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        # CR #12: citing 300 of 350 lines is NOT dumped verbatim into the Judge prompt.
+        flines = [f"row {i}" for i in range(1, 351)]
+        block = run_review.render_judge_excerpt(flines, 1, 300, "src/big.ts")
+        self.assertLessEqual(len(block), run_review.JUDGE_EXCERPT_MAX_CHARS)
+        self.assertIn("lines omitted", block)
+        self.assertIn("row 1", block)
+        self.assertIn("row 300", block)
+        self.assertNotIn("row 150", block)
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "src").mkdir()
+            pathlib.Path(tmp, "src", "big.ts").write_text("\n".join(flines) + "\n", encoding="utf-8")
+            judge_input = run_review.build_judge_input(
+                [
+                    {
+                        "path": "src/big.ts",
+                        "start": 1,
+                        "end": 300,
+                        "severity": "high",
+                        "rest": "High · Big range",
+                        "body_text": "Every row is wrong.",
+                    }
+                ],
+                "Judge prompt",
+                worktree_root=tmp,
+            )
+        excerpt_region = judge_input.split("Ground-truth file excerpt")[1].split("```")[1].strip()
+        self.assertLessEqual(len(excerpt_region), run_review.JUDGE_EXCERPT_MAX_CHARS)
+        self.assertIn("lines omitted", excerpt_region)
+        self.assertNotIn("row 150", judge_input)
+
+        # CR #13a: long hint lines stop on a whole-line boundary, never mid-line.
+        diff = (
+            "diff --git a/pkg/ok.py b/pkg/ok.py\n"
+            "+++ b/pkg/ok.py\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+LINE_ONE = 1\n"
+            "+LINE_TWO = 2\n"
+            "+LINE_THREE = 3\n"
+        )
+        messages = [f"warning {idx} " + "x" * 380 for idx in range(1, 7)]
+        lint_stdout = "".join(f"pkg/ok.py:{idx}: {msg}\n" for idx, msg in enumerate(messages, start=1))
+
+        class _FakeProc:
+            returncode = 0
+            stderr = ""
+
+            def __init__(self, out):
+                self.stdout = out
+
+        def hint_runner(cmd, **kwargs):
+            return _FakeProc(lint_stdout if "bash" in cmd else "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree = pathlib.Path(tmp) / "wt"
+            (worktree / "pkg").mkdir(parents=True)
+            (worktree / "pkg" / "ok.py").write_text(
+                "LINE_ONE = 1\nLINE_TWO = 2\nLINE_THREE = 3\n", encoding="utf-8"
+            )
+            with credential_free_env(), no_external_tools(), mock.patch.object(
+                run_review, "_unprivileged_user_available", return_value=True
+            ):
+                hints = run_review.collect_diff_static_hints(
+                    diff,
+                    ["pkg/ok.py"],
+                    worktree_root=str(worktree),
+                    custom_lint_cmd="huggy-lint",
+                    runner=hint_runner,
+                )
+        expect = [f"- `pkg/ok.py:{idx}` {msg}" for idx, msg in enumerate(messages, start=1)]
+        out_lines = hints.splitlines()
+        self.assertGreaterEqual(len(out_lines), 1, hints)
+        self.assertLess(len(out_lines), len(expect), hints)
+        self.assertLessEqual(len(hints), run_review.STATIC_HINT_MAX_CHARS)
+        for line in out_lines:
+            # Every emitted line is one COMPLETE diagnostic, never a truncated `path:line` fragment.
+            self.assertIn(line, expect)
+
+        # CR #13b: a lint dir that survives `rmtree` logs a warning instead of raising.
+        stderr = io.StringIO()
+        real_rmtree = shutil.rmtree
+
+        def stubborn_rmtree(path, *args, **kwargs):
+            if "huggy-lint-" in str(path):
+                return None  # simulate a `nobody`-owned leftover that cannot be removed
+            return real_rmtree(path, *args, **kwargs)
+
+        leftover_root = pathlib.Path(tempfile.mkdtemp())
+        worktree = leftover_root / "wt"
+        (worktree / "pkg").mkdir(parents=True)
+        (worktree / "pkg" / "ok.py").write_text("LINE_ONE = 1\n", encoding="utf-8")
+        try:
+            with credential_free_env(), no_external_tools(), mock.patch.object(
+                run_review.shutil, "rmtree", stubborn_rmtree
+            ), contextlib.redirect_stderr(stderr):
+                self.assertEqual(
+                    run_review.collect_diff_static_hints(diff, ["pkg/ok.py"], worktree_root=str(worktree)),
+                    "",
+                )
+        finally:
+            leftover = re.search(r"/tmp/huggy-lint-\S+", stderr.getvalue())
+            if leftover:
+                real_rmtree(leftover.group(0), ignore_errors=True)
+            real_rmtree(str(leftover_root), ignore_errors=True)
+        self.assertIn("could not be removed", stderr.getvalue())
+
+        # CR #14: the `--json-out` artifact redacts the live API key like the published markdown.
+        secret = "sk-live-" + "Z7q2" * 6
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp, "summary.json")
+            run_review.write_json_summary(
+                str(out),
+                [
+                    {
+                        "path": "src/a.ts",
+                        "start": 3,
+                        "end": 3,
+                        "severity": "high",
+                        "rest": f"High · Guard the {secret} export",
+                        "body_text": f"Never ship `{secret}` in a client bundle.",
+                        "confidence": 91,
+                    }
+                ],
+                3,
+                False,
+                False,
+                api_key=secret,
+            )
+            raw = out.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        self.assertNotIn(secret, raw)
+        self.assertIn("[redacted]", payload["candidates"][0]["title"])
+        self.assertIn("[redacted]", payload["candidates"][0]["body"])
+
+    def test_v123_judge_decisions_never_fabricate_confidence(self):
+        """CR #15/#16: a missing `confidence` or conflicting duplicate rows leave a candidate undecided."""
+        import json
+        import tempfile
+
+        cand = {
+            "path": "src/a.ts",
+            "start": 1,
+            "end": 1,
+            "severity": "high",
+            "rest": "High · Guard the export",
+            "body_text": "Callers crash on null.",
+        }
+
+        # A row with no `confidence` is not a decision: `65` is never invented.
+        self.assertEqual(
+            run_review.parse_validated_judge_decisions(
+                {"decisions": [{"index": 0, "action": "keep"}]}, 1
+            ),
+            {},
+        )
+        undecided = run_review.apply_judge_decisions(
+            [dict(cand, confidence=90)], {"decisions": [{"index": 0, "action": "keep"}]}
+        )
+        self.assertEqual(len(undecided), 1)
+        self.assertEqual(undecided[0]["severity"], "low")
+        self.assertNotIn("confidence", undecided[0])
+        self.assertIsNone(run_review._optional_confidence(undecided[0]))
+
+        # Conflicting duplicate rows leave the index undecided, in BOTH orders.
+        conflict = [
+            {"index": 0, "action": "keep", "confidence": 90},
+            {"index": 0, "action": "drop", "confidence": 90},
+        ]
+        for decisions in (conflict, list(reversed(conflict))):
+            self.assertEqual(
+                run_review.parse_validated_judge_decisions({"decisions": decisions}, 1), {}
+            )
+            kept = run_review.apply_judge_decisions([dict(cand)], {"decisions": decisions})
+            self.assertEqual(len(kept), 1, decisions)
+            self.assertEqual(kept[0]["severity"], "low")
+            self.assertIsNone(run_review._optional_confidence(kept[0]))
+
+        # End-to-end: the review pipeline reports PARTIAL coverage instead of a clean full-coverage run.
+        old_cwd, old_env, old_argv = os.getcwd(), os.environ.copy(), sys.argv[:]
+        old_invoke = run_review.invoke_pi
+        old_which = run_review.shutil.which
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.chdir(tmp)
+                (pathlib.Path(tmp) / "src").mkdir()
+                (pathlib.Path(tmp) / "src" / "alpha.ts").write_text(
+                    "export const value = 1;\n", encoding="utf-8"
+                )
+                (pathlib.Path(tmp) / "pi-action" / "prompts").mkdir(parents=True)
+                (pathlib.Path(tmp) / "pi-action" / "prompts" / "judge.md").write_text(
+                    "Judge prompt", encoding="utf-8"
+                )
+                (pathlib.Path(tmp) / "brief-template.md").write_text("Review prompt", encoding="utf-8")
+                (pathlib.Path(tmp) / "rubric.md").write_text("", encoding="utf-8")
+                (pathlib.Path(tmp) / "scoped-rules.md").write_text("", encoding="utf-8")
+                (pathlib.Path(tmp) / "diff.patch").write_text(
+                    "diff --git a/src/alpha.ts b/src/alpha.ts\n--- a/src/alpha.ts\n"
+                    "+++ b/src/alpha.ts\n@@ -0,0 +1,1 @@\n+export const value = 1;\n",
+                    encoding="utf-8",
+                )
+                (pathlib.Path(tmp) / "pr-meta.json").write_text("{}", encoding="utf-8")
+                (pathlib.Path(tmp) / "static-hints.md").write_text("", encoding="utf-8")
+                os.environ.update(
+                    {"RUNNER_TEMP": tmp, "PI_API_KEY": "test-key", "PI_JUDGE_PASS": "true"}
+                )
+
+                def fake_invoke(**kwargs):
+                    if kwargs.get("label") == "judge":
+                        # Missing `confidence`: no trustworthy decision for candidate 0.
+                        return json.dumps({"decisions": [{"index": 0, "action": "keep"}]})
+                    return (
+                        "## Review by Huggy\n\n**Verdict:** needs changes\n"
+                        "**Effort:** 3 · **Security:** No issues\n\n"
+                        "### `src/alpha.ts:1` · High · Guard the export\n\nCallers crash on null.\n"
+                    )
+
+                run_review.invoke_pi = fake_invoke
+                run_review.shutil.which = lambda *args, **kwargs: None
+                summary_path = os.path.join(tmp, "summary.json")
+                sys.argv = ["run_review.py", "--dry-run", "--json-out", summary_path]
+                self.assertEqual(run_review.main(), 0)
+                summary = json.loads(pathlib.Path(summary_path).read_text(encoding="utf-8"))
+                review_md = pathlib.Path(tmp, "review.md").read_text(encoding="utf-8")
+        finally:
+            run_review.invoke_pi = old_invoke
+            run_review.shutil.which = old_which
+            sys.argv = old_argv
+            os.chdir(old_cwd)
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertTrue(summary["partial_coverage"])
+        self.assertEqual(len(summary["candidates"]), 1)
+        self.assertEqual(summary["candidates"][0]["severity"], "low")
+        self.assertIsNone(summary["candidates"][0]["confidence"])
+        self.assertIn("Judge pass interrupted (partial coverage)", review_md)
 
 
 if __name__ == "__main__":

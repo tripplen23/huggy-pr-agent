@@ -750,28 +750,60 @@ def _optional_confidence(cand: dict) -> int | None:
         return None
 
 
+def parse_validated_judge_decisions(
+    decisions_obj: dict | None, num_candidates: int
+) -> dict[int, tuple[str, int]]:
+    """Single source of truth for Judge rows: strict validation, no fabricated verdicts, no index conflicts.
+
+    A row is accepted only when it carries an in-range integer `index`, an explicit `action` string, and a
+    finite numeric `confidence` inside `0..100`. Missing `action` is NOT defaulted to `keep` and a missing or
+    malformed `confidence` is NOT defaulted to `65`: such rows are skipped so the candidate stays *undecided*
+    (reported as partial coverage) instead of being silently kept with an invented precision score.
+    Conflicting duplicate rows for the same index leave that index undecided regardless of row order.
+    """
+    if not decisions_obj or not isinstance(decisions_obj.get("decisions"), list):
+        return {}
+    valid_by_idx: dict[int, tuple[str, int]] = {}
+    conflicted: set[int] = set()
+    for item in decisions_obj["decisions"]:
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index")
+        if not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < num_candidates:
+            continue
+        raw_act = item.get("action")
+        if not isinstance(raw_act, str):
+            continue
+        act = raw_act.strip().lower()
+        if act not in ("keep", "drop", "disarm_suggestion"):
+            continue
+        raw_conf = item.get("confidence")
+        if raw_conf is None or isinstance(raw_conf, bool):
+            continue
+        try:
+            val = float(raw_conf)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(val) or not 0.0 <= val <= 100.0:
+            continue
+        conf = int(val)
+        if idx in conflicted:
+            continue
+        if idx in valid_by_idx and valid_by_idx[idx] != (act, conf):
+            # Two rows disagree about the same candidate: keep neither, so it stays undecided.
+            valid_by_idx.pop(idx)
+            conflicted.add(idx)
+            continue
+        valid_by_idx[idx] = (act, conf)
+    return valid_by_idx
+
+
 def apply_judge_decisions(candidates: list[dict], decisions_obj: dict | None) -> list[dict]:
     """Filter, confidence-gate (`>=80` inline, `65..79` demoted to Low), and disarm candidates."""
     if not decisions_obj or not isinstance(decisions_obj.get("decisions"), list):
         return candidates
 
-    decision_by_idx: dict[int, tuple[str, int]] = {}
-    for item in decisions_obj["decisions"]:
-        if not isinstance(item, dict):
-            continue
-        idx = item.get("index")
-        act = (item.get("action") or "keep").strip().lower()
-        raw_conf = item.get("confidence")
-        try:
-            conf = 0 if isinstance(raw_conf, bool) else int(float(raw_conf))
-        except (TypeError, ValueError):
-            conf = 65
-        if (
-            isinstance(idx, int)
-            and not isinstance(idx, bool)
-            and act in ("keep", "drop", "disarm_suggestion")
-        ):
-            decision_by_idx[idx] = (act, conf)
+    decision_by_idx = parse_validated_judge_decisions(decisions_obj, len(candidates))
 
     kept: list[dict] = []
     for i, c in enumerate(candidates):
@@ -818,22 +850,12 @@ def extract_resolved_threads_summary(gql_data: dict) -> list[str]:
         path = t.get("path") or "unknown"
         ln = t.get("line") or t.get("originalLine") or "?"
         summary = fetch_pr_context.clean_body(c_nodes[0].get("body") or "", limit=300)
-        # An explicitly acknowledged thread ("Fixed in `sha`" / bot "Pushed `sha`") was addressed, not
-        # dismissed — same rule `fetch_pr_context.format_pr_context` applies.
-        acknowledged = any(
-            fetch_pr_context.FIXED_ACK_RE.match(
-                fetch_pr_context.clean_body(c.get("body") or "", limit=220).strip()
-            )
-            for c in c_nodes[1:]
-            if c
-        )
-        # Three-state awareness: resolved *and* still pointing at unchanged code is a dismissal,
-        # so the Judge must not re-nag it; resolved-but-outdated threads are superseded drafts.
-        if t.get("isResolved") and t.get("isOutdated") is False and not acknowledged:
-            label = "[RESOLVED — code unchanged / dismissed]"
-        else:
-            label = "[RESOLVED]"
-        out.append(f"- `{path}:{ln}` {label}: {summary}")
+        # Deliberately NEUTRAL: GitHub's `isOutdated == False` does NOT mean the thread was dismissed —
+        # the fix may have landed in a caller file that this thread never touched (same reason
+        # `fetch_pr_context` never treats a bare acknowledgment as pushback). Explicit pushback is
+        # already carried by `extract_downvoted_feedback` (`👎`) and `team_learnings`, so labeling the
+        # thread here would only invite the Judge to re-nag a fixed issue.
+        out.append(f"- `{path}:{ln}` [RESOLVED]: {summary}")
     return out[-15:]
 
 
@@ -888,6 +910,59 @@ def extract_enclosing_excerpt(
 
 JUDGE_THINKING_FLOOR = ("off", "minimal", "low")
 
+# Hard per-candidate budget for the ground-truth excerpt embedded in the Judge prompt. A Finder that cites a
+# whole 400-line file (or a minified single-line bundle) must never be able to blow up the prompt.
+JUDGE_EXCERPT_MAX_LINES = 72
+JUDGE_EXCERPT_MAX_CHARS = 6000
+JUDGE_EXCERPT_EDGE_LINES = 32
+JUDGE_EXCERPT_LINE_CHARS = 240
+
+
+def _clamp_excerpt_line(text: str, limit: int = JUDGE_EXCERPT_LINE_CHARS) -> str:
+    """Clamp one rendered excerpt line so a minified/generated line cannot dominate the prompt."""
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)] + "..."
+
+
+def render_judge_excerpt(flines: list[str], start: int, end: int, path: str) -> str:
+    """Render one candidate's ground-truth excerpt inside a hard line and character budget.
+
+    A range that fits `JUDGE_EXCERPT_MAX_LINES` keeps the full enclosing function/class context (guards,
+    types, cleanup) via `extract_enclosing_excerpt`. A range that is itself wider than that budget is NOT
+    grown — the head and tail are shown around an explicit omission marker that tells the Judge how to
+    inspect the middle with `read(...)`. Individual lines are clamped to `JUDGE_EXCERPT_LINE_CHARS` and the
+    joined block is capped at `JUDGE_EXCERPT_MAX_CHARS`.
+    """
+    total = len(flines)
+    if total <= 0:
+        return ""
+    start = max(1, min(int(start), total))
+    end = max(start, min(int(end), total))
+    rendered: list[str] = []
+    if end - start + 1 <= JUDGE_EXCERPT_MAX_LINES:
+        lo, hi = extract_enclosing_excerpt(flines, start, end, max_lines=JUDGE_EXCERPT_MAX_LINES)
+        for ln_no in range(lo, hi + 1):
+            marker = ">>" if start <= ln_no <= end else "  "
+            rendered.append(_clamp_excerpt_line(f"{marker} L{ln_no:<5d} {flines[ln_no - 1]}"))
+    else:
+        head_end = min(end, start + JUDGE_EXCERPT_EDGE_LINES - 1)
+        tail_start = max(head_end + 1, end - JUDGE_EXCERPT_EDGE_LINES + 1)
+        for ln_no in range(start, head_end + 1):
+            rendered.append(_clamp_excerpt_line(f">> L{ln_no:<5d} {flines[ln_no - 1]}"))
+        omitted_count = max(0, tail_start - head_end - 1)
+        rendered.append(
+            f"  ... [{omitted_count} lines omitted — use read({path!r}, offset=..., limit=...) to inspect] ..."
+        )
+        for ln_no in range(tail_start, end + 1):
+            rendered.append(_clamp_excerpt_line(f">> L{ln_no:<5d} {flines[ln_no - 1]}"))
+    block = "\n".join(rendered)
+    if len(block) > JUDGE_EXCERPT_MAX_CHARS:
+        trunc_marker = "\n  ... [excerpt truncated to the Judge budget — use read(...) to inspect] ..."
+        keep = max(0, JUDGE_EXCERPT_MAX_CHARS - len(trunc_marker))
+        block = block[:keep] + trunc_marker
+    return block
+
 
 def judge_thinking_level(thinking: str, security_attention: bool, candidates: list[dict]) -> str:
     """Escalate the Judge to `medium` thinking only when a High finding or security signal is in play."""
@@ -937,18 +1012,12 @@ def build_judge_input(
     for i, c in enumerate(candidates):
         loc = f"{c['path']}:{c['start']}-{c['end']}" if c["start"] != c["end"] else f"{c['path']}:{c['start']}"
         full_path = post_review.safe_worktree_file(worktree_root, c["path"])
-        snippet_lines = []
-        snippet_limit = 60
         if full_path:
             with open(full_path, encoding="utf-8", errors="replace") as ffh:
                 flines = ffh.read().splitlines()
-            lo, hi = extract_enclosing_excerpt(flines, c["start"], c["end"])
-            snippet_limit = max(60, hi - lo + 1)
-            for ln_no in range(lo, hi + 1):
-                marker = ">>" if c["start"] <= ln_no <= c["end"] else "  "
-                snippet_lines.append(f"{marker} L{ln_no:<5d} {flines[ln_no - 1]}")
+            excerpt_block = render_judge_excerpt(flines, c["start"], c["end"], c["path"])
         else:
-            snippet_lines.append("(path not present inside repository worktree)")
+            excerpt_block = "(path not present inside repository worktree)"
 
         blocks.extend(
             [
@@ -957,7 +1026,7 @@ def build_judge_input(
                 "",
                 f"Ground-truth file excerpt (`{c['path']}`):",
                 "```",
-                "\n".join(snippet_lines[:snippet_limit]),
+                excerpt_block,
                 "```",
                 "",
             ]
@@ -1152,8 +1221,10 @@ def _has_live_credentials_in_env(env: dict | None = None) -> bool:
 def _unprivileged_user_available(worktree_root: str, runner, safe_env: dict[str, str]) -> bool:
     """True when `sudo -n -u nobody` can read the worktree, so a custom lint command can be sandboxed.
 
-    Only probed for a real `subprocess.run`: test doubles must deterministically receive the plain
-    `["bash", "-lc", lint_cmd]` argv instead of depending on the host's sudoers configuration.
+    A `False` result means `collect_diff_static_hints` skips `custom_lint_cmd` entirely and logs a diagnostic:
+    it never falls back to running the PR-controlled command as `runner` (which would expose the live model
+    and cloud credentials this process holds). Only a real `subprocess.run` is probed, so test doubles
+    deterministically report the sandbox as unavailable instead of depending on host sudoers configuration.
     """
     if runner is not subprocess.run or os.name != "posix" or not shutil.which("sudo"):
         return False
@@ -1316,18 +1387,24 @@ def collect_diff_static_hints(
         finally:
             if ran_as_nobody:
                 try:
-                    runner(
+                    proc = runner(
                         ["sudo", "-n", "-u", "nobody", "--", "rm", "-rf", isolated_dir],
                         capture_output=True,
                         timeout=5,
                         env=safe_env,
                     )
+                    if getattr(proc, "returncode", 0) != 0:
+                        sys.stderr.write(
+                            f"[static-hints] cleanup of {isolated_dir} returned {proc.returncode}\n"
+                        )
                 except Exception as exc:
                     sys.stderr.write(f"[static-hints] cleanup of {isolated_dir} failed: {exc}\n")
-            try:
-                shutil.rmtree(isolated_dir, ignore_errors=True)
-            except Exception as exc:
-                sys.stderr.write(f"[static-hints] cleanup of {isolated_dir} failed: {exc}\n")
+            # Residual check: `nobody`-owned files can survive the unprivileged rm, so never assume success.
+            shutil.rmtree(isolated_dir, ignore_errors=True)
+            if os.path.exists(isolated_dir):
+                sys.stderr.write(
+                    f"[static-hints] warning: temporary lint dir {isolated_dir} could not be removed\n"
+                )
 
     seen: set[tuple[str, int, str]] = set()
     hints: list[str] = []
@@ -1349,7 +1426,17 @@ def collect_diff_static_hints(
         hints.append(f"- `{rel}:{line_no}` {msg}")
         if len(hints) >= STATIC_HINT_MAX_LINES:
             break
-    return "\n".join(hints)[:STATIC_HINT_MAX_CHARS]
+    # Whole-line budget: slicing the joined blob would cut the final diagnostic mid-line and publish a
+    # truncated, misleading `path:line`, so accumulate complete lines until the next one would overflow.
+    out_lines: list[str] = []
+    used = 0
+    for hint in hints:
+        cost = len(hint) + (1 if out_lines else 0)
+        if used + cost > STATIC_HINT_MAX_CHARS:
+            break
+        out_lines.append(hint)
+        used += cost
+    return "\n".join(out_lines)
 
 
 def read_text_file(path: str, default: str = "") -> str:
@@ -1368,6 +1455,7 @@ def write_json_summary(
     security_attention: bool,
     has_partial_failure: bool,
     max_findings: int = 8,
+    api_key: str = "",
 ) -> None:
     """Write a machine-readable review summary so prompt/model changes can be benchmarked offline."""
     if not path:
@@ -1388,8 +1476,9 @@ def write_json_summary(
                 "severity": c.get("severity"),
                 # Never fabricate a confidence: `None` means the Judge pass did not verify this candidate.
                 "confidence": _optional_confidence(c),
-                "title": c.get("rest") or "",
-                "body": c.get("body_text") or "",
+                # Redacted exactly like the published markdown: the JSON artifact is an uploaded review output.
+                "title": redact_secret(c.get("rest") or "", api_key),
+                "body": redact_secret(c.get("body_text") or "", api_key),
                 "published": id(c) in published_ids,
             }
             for c in candidates
@@ -1572,22 +1661,15 @@ def main() -> int:
         )
         decisions = extract_json_object(judge_raw) if judge_raw else None
         if decisions and isinstance(decisions.get("decisions"), list):
-            # A truncated/partial Judge answer must never masquerade as full coverage: any candidate without
-            # an integer decision index marks the whole review as partial.
-            decided_indices = {
-                d.get("index")
-                for d in decisions["decisions"]
-                if isinstance(d, dict)
-                and isinstance(d.get("index"), int)
-                and not isinstance(d.get("index"), bool)
-                and (d.get("action") or "keep").strip().lower() in ("keep", "drop", "disarm_suggestion")
-            }
-            missing_any = any(idx not in decided_indices for idx in range(len(cands)))
+            # A truncated/partial Judge answer must never masquerade as full coverage: any candidate without a
+            # fully validated decision row (same validator `apply_judge_decisions` uses) marks the run partial.
+            valid_by_idx = parse_validated_judge_decisions(decisions, len(cands))
+            missing_any = any(idx not in valid_by_idx for idx in range(len(cands)))
             before_n = len(cands)
             filtered = apply_judge_decisions(cands, decisions)
             print(f"[judge] Kept {len(filtered)}/{before_n} findings.")
             if missing_any:
-                undecided = sum(1 for idx in range(len(cands)) if idx not in decided_indices)
+                undecided = sum(1 for idx in range(len(cands)) if idx not in valid_by_idx)
                 print(f"[judge] {undecided} candidate(s) had no Judge decision; marking partial coverage.")
             return filtered, missing_any
         return cands, True
@@ -1646,6 +1728,7 @@ def main() -> int:
             any_sec,
             has_partial,
             max_findings=max_findings,
+            api_key=api_key,
         )
         return 1 if judge_failed else 0
 
@@ -1869,6 +1952,7 @@ def main() -> int:
                 any_sec,
                 has_partial,
                 max_findings=max_findings,
+                api_key=api_key,
             )
             print(f"[find] Saved {len(all_candidates)} candidate(s) for precision Judge pass.")
             return 0
@@ -1909,6 +1993,7 @@ def main() -> int:
         any_sec,
         has_partial,
         max_findings=max_findings,
+        api_key=api_key,
     )
     if dry_run_inline:
         sys.stdout.write("\n---- dry-run review ----\n")
