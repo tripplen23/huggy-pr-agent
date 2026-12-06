@@ -225,6 +225,7 @@ def _closing_markup(clipped: str) -> str:
     open_details = 0
     open_fence: tuple[str, int] | None = None
     para: list[str] = []
+    block_start_re = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]|\d{1,9}[.)][ \t]|>)")
 
     def flush_para() -> None:
         """Count `<details>` tags in one buffered paragraph of consecutive non-fence, non-blank lines."""
@@ -233,10 +234,13 @@ def _closing_markup(clipped: str) -> str:
             return
         text = "\n".join(para)
         para.clear()
-        # A CommonMark code span may legally cross line breaks, so complete spans are stripped per
-        # paragraph (not per line): "Use `foo\n<details>`" across two lines must never look like a real
-        # `</details>` to this counter.
-        plain = re.sub(r"(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)", "", text)
+        # A CommonMark code span may legally cross line breaks, while backslash-escaped backticks (`\``)
+        # stay literal text and cannot open or close a span.
+        plain = re.sub(
+            r"(?<!\\)((?:\\\\)*)(`+)(?!`)[\s\S]*?(?<!\\)(?<!`)(?:\\\\)*\2(?!`)",
+            r"\1",
+            text,
+        )
         open_details += len(DETAILS_OPEN_RE.findall(plain)) - len(DETAILS_CLOSE_RE.findall(plain))
 
     for line in clipped.splitlines():
@@ -260,6 +264,8 @@ def _closing_markup(clipped: str) -> str:
             # A blank line ends the paragraph: an unclosed span never survives a paragraph break.
             flush_para()
             continue
+        if block_start_re.match(line):
+            flush_para()
         para.append(line)
     flush_para()
     open_details = max(0, open_details)

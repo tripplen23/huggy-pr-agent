@@ -1337,15 +1337,14 @@ def _split_top_level_actions(text: str) -> list[str]:
     return [action for action in actions if action.strip()]
 
 
-def _strip_sql_comments(sql: str) -> str:
-    """Replace `-- ...` / `/* ... */` comments and mask `'...'` literals with spaces.
+DYNAMIC_SQL_EXEC_RE = re.compile(
+    r"\b(?:EXECUTE(?:\s+IMMEDIATE)?|PREPARE\s+[A-Za-z_][A-Za-z0-9_]*\s+FROM)\s*'((?:[^']|'')*)'",
+    re.I,
+)
 
-    Quote-aware so a `'-- not a comment'` literal and an escaped `''` / `""` quote are still recognised
-    as quoted text, and character-for-character in length so the offsets of the remaining text are
-    unchanged. `'...'` string *values* are masked to spaces (their quotes kept, newlines preserved), so a
-    row such as `INSERT INTO ddl_audit (sql) VALUES ('TRUNCATE TABLE events')` can neither create nor
-    excuse a DDL hit, while `"..."` identifiers stay intact (`"a,b"` is still one token).
-    """
+
+def _strip_sql_comments_only(sql: str) -> str:
+    """Replace `-- ...` and `/* ... */` comments outside `'...'` / `"..."` with spaces, keeping literals intact."""
     out: list[str] = []
     quote = ""
     idx = 0
@@ -1353,20 +1352,13 @@ def _strip_sql_comments(sql: str) -> str:
     while idx < end:
         ch = sql[idx]
         if quote:
+            out.append(ch)
             if ch == quote:
-                # The closing quote (and both halves of an escaped `''` / `""`) is kept verbatim.
-                out.append(ch)
                 if idx + 1 < end and sql[idx + 1] == quote:
                     out.append(quote)
                     idx += 2
                     continue
                 quote = ""
-                idx += 1
-                continue
-            if quote == '"':
-                out.append(ch)  # double-quoted identifiers are kept whole for the DDL probes
-            else:
-                out.append("\n" if ch == "\n" else " ")  # mask the `'...'` literal body
             idx += 1
             continue
         if ch in ("'", '"'):
@@ -1392,17 +1384,96 @@ def _strip_sql_comments(sql: str) -> str:
     return "".join(out)
 
 
-def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
+def _mask_sql_quoted_bodies(sql_no_comments: str) -> str:
+    """Mask `'...'` bodies to spaces and `"..."` bodies to `_` (preserving quote delimiters).
+
+    `'...'` string data (`VALUES ('TRUNCATE TABLE events')`) and MySQL/BigQuery `"..."` string data
+    (`VALUES ("TRUNCATE TABLE events")`) cannot fake DDL keywords, while ANSI `"..."` identifiers
+    (`"a,b"`, `"users"`) stay single non-space, comma-free tokens so `ALTER TABLE` / `TRUNCATE` probes
+    still parse them accurately.
+    """
+    out: list[str] = []
+    quote = ""
+    idx = 0
+    end = len(sql_no_comments)
+    while idx < end:
+        ch = sql_no_comments[idx]
+        if quote:
+            if ch == quote:
+                out.append(ch)
+                if idx + 1 < end and sql_no_comments[idx + 1] == quote:
+                    out.append(quote)
+                    idx += 2
+                    continue
+                quote = ""
+                idx += 1
+                continue
+            if ch == "\n":
+                out.append("\n")
+            else:
+                out.append("_" if quote == '"' else " ")
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """Strip SQL comments and mask quoted bodies so string data can neither fake nor excuse DDL."""
+    return _mask_sql_quoted_bodies(_strip_sql_comments_only(sql))
+
+
+def _split_unquoted_sql_statements(sql_no_comments: str) -> list[str]:
+    """Split comment-stripped SQL on `;` outside `'...'` / `"..."` quotes."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    idx = 0
+    end = len(sql_no_comments)
+    while idx < end:
+        ch = sql_no_comments[idx]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                if idx + 1 < end and sql_no_comments[idx + 1] == quote:
+                    buf.append(quote)
+                    idx += 2
+                    continue
+                quote = ""
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch == ";":
+            stmts.append("".join(buf))
+            buf = []
+            idx += 1
+            continue
+        buf.append(ch)
+        idx += 1
+    if buf:
+        stmts.append("".join(buf))
+    return stmts
+
+
+def _sql_ddl_hit(sql_text: str, sql_file: bool, _depth: int = 0) -> str:
     """Return the first lock-prone/destructive DDL statement in `sql_text`, or "".
 
-    Comments are stripped first (quote-aware), so a commented-out `-- CREATE INDEX` or an inline
-    `-- use CONCURRENTLY in production` note can neither create nor excuse a hit. Each `;`-delimited
-    statement is then collapsed to single spaces and probed with linear regexes, so a 100KB
-    minified/migration line is scanned in O(n) with zero catastrophic backtracking.
+    Comments are stripped first (quote-aware), statements are split only on unquoted `;`, and quoted
+    literal bodies are masked before probing — while `EXECUTE '...'` / `PREPARE ... FROM '...'` dynamic
+    SQL operands are inspected one level deep so `DO $$ BEGIN EXECUTE 'DROP TABLE legacy'; END $$;`
+    remains visible.
     """
     destructive_re = DDL_DESTRUCTIVE_SQL_RE if sql_file else DDL_DESTRUCTIVE_CODE_RE
-    for stmt in _strip_sql_comments(sql_text)[:DDL_SCAN_CHARS].split(";"):
-        flat = " ".join(stmt.split())
+    uncommented = _strip_sql_comments_only(sql_text)[:DDL_SCAN_CHARS]
+    for raw_stmt in _split_unquoted_sql_statements(uncommented):
+        flat = " ".join(_mask_sql_quoted_bodies(raw_stmt).split())
         if not flat:
             continue
         destructive = destructive_re.search(flat)
@@ -1420,6 +1491,11 @@ def _sql_ddl_hit(sql_text: str, sql_file: bool) -> str:
         index_hit = DDL_INDEX_RE.search(flat)
         if index_hit and not DDL_CONCURRENTLY_RE.search(flat):
             return index_hit.group(0)
+        if _depth == 0:
+            for dyn_m in DYNAMIC_SQL_EXEC_RE.finditer(raw_stmt):
+                dyn_hit = _sql_ddl_hit(dyn_m.group(1).replace("''", "'"), sql_file=True, _depth=1)
+                if dyn_hit:
+                    return dyn_hit
     return ""
 
 
@@ -1445,48 +1521,12 @@ def _ddl_statement_hit(code: str, path: str) -> str:
     return ""
 
 
-def _strip_sql_line_comment(line: str) -> str:
-    """Drop a `-- ...` comment that sits outside `'...'` / `"..."` on a single SQL line.
-
-    Quote-aware, so `SELECT '--'` keeps its literal, and it never touches a `/* ... */` block, which is
-    stripped later on the whole `;`-delimited statement (a block comment can span hunk lines).
-    """
-    out: list[str] = []
-    quote = ""
-    idx = 0
-    end = len(line)
-    while idx < end:
-        ch = line[idx]
-        if quote:
-            out.append(ch)
-            if ch == quote:
-                if idx + 1 < end and line[idx + 1] == quote:
-                    out.append(quote)
-                    idx += 2
-                    continue
-                quote = ""
-            idx += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            out.append(ch)
-            idx += 1
-            continue
-        if line.startswith("--", idx):
-            break
-        out.append(ch)
-        idx += 1
-    return "".join(out)
-
-
 def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) -> dict[str, list[str]]:
     """Return `{path: [hit, ...]}` for `.sql` DDL statements overlapping an added hunk line.
 
-    Line-at-a-time scanning misses `ALTER TABLE users\n  ADD COLUMN plan text NOT NULL;`, so hunk
-    content is accumulated into `;`-terminated statements (bounded by `DDL_SCAN_CHARS`, `--` comments
-    skipped). `stmt_has_add` gates the probe: a statement built purely from unchanged context lines is
-    never reported, so a pre-existing lock-prone statement above the diff stays silent. Test fixtures are
-    never schema changes, and `allowed_paths` (the review bundle) keeps out-of-bundle files silent.
+    Hunk lines are lexed statefully across `'...'` / `"..."` quotes and `--` / `/* ... */` comments so a
+    `;` inside a string literal (`VALUES ('...; CREATE INDEX ...')`) or comment never splits a statement
+    in half. `stmt_has_add` gates the probe so purely unchanged context statements stay silent.
     """
     hits: dict[str, list[str]] = {}
     cur_path = ""
@@ -1494,11 +1534,18 @@ def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) ->
     buf: list[str] = []
     size = 0
     stmt_has_add = False
+    quote = ""
+    in_block_comment = False
+
+    def _reset_lex() -> None:
+        nonlocal quote, in_block_comment
+        quote = ""
+        in_block_comment = False
 
     def _flush() -> None:
         nonlocal buf, size, stmt_has_add
         if stmt_has_add and cur_path:
-            hit = _sql_ddl_hit("\n".join(buf), sql_file=True)
+            hit = _sql_ddl_hit("".join(buf), sql_file=True)
             if hit:
                 bucket = hits.setdefault(cur_path, [])
                 if hit not in bucket:
@@ -1510,6 +1557,7 @@ def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) ->
     for raw in (diff_text or "").splitlines():
         if raw.startswith("diff --git "):
             _flush()
+            _reset_lex()
             cur_path = ""
             in_hunk = False
             continue
@@ -1532,30 +1580,71 @@ def _scan_sql_hunk_ddl(diff_text: str, allowed_paths: set[str] | None = None) ->
             continue
         if raw.startswith("@@"):
             _flush()
+            _reset_lex()
             continue
         if not cur_path or raw.startswith("\\") or raw.startswith("-") or raw[:1] not in ("+", " "):
             continue
         added = raw.startswith("+")
-        # `-- ...` comments are stripped *before* the `;` split, so a `;` mentioned in a comment never
-        # terminates the statement and `CREATE INDEX idx ON t (id) -- add CONCURRENTLY later` keeps the
-        # real statement (and therefore flags the missing CONCURRENTLY).
-        text = _strip_sql_line_comment(raw[1:])
-        if not text.strip():
-            continue
-        segments = text.split(";")
-        for idx, segment in enumerate(segments):
-            if segment.strip():
+        line = raw[1:] + "\n"
+        idx = 0
+        end = len(line)
+        seg: list[str] = []
+
+        def _commit_seg() -> None:
+            nonlocal size, stmt_has_add
+            chunk = "".join(seg)
+            seg.clear()
+            if chunk.strip():
                 if added:
                     stmt_has_add = True
-                # Only the first `DDL_SCAN_CHARS` characters are buffered, but a wide statement is never
-                # wiped mid-flight: dropping `buf` here would lose every `ADD ... NOT NULL` action that
-                # follows a long column list and silently excuse `NOT NULL without DEFAULT`.
                 if size < DDL_SCAN_CHARS:
-                    keep = segment[: DDL_SCAN_CHARS - size]
+                    keep = chunk[: DDL_SCAN_CHARS - size]
                     buf.append(keep)
                     size += len(keep)
-            if idx < len(segments) - 1:
+
+        while idx < end:
+            ch = line[idx]
+            if in_block_comment:
+                if line.startswith("*/", idx):
+                    in_block_comment = False
+                    seg.append(" ")
+                    idx += 2
+                    continue
+                if ch == "\n":
+                    seg.append("\n")
+                idx += 1
+                continue
+            if quote:
+                seg.append(ch)
+                if ch == quote:
+                    if idx + 1 < end and line[idx + 1] == quote:
+                        seg.append(quote)
+                        idx += 2
+                        continue
+                    quote = ""
+                idx += 1
+                continue
+            if line.startswith("--", idx):
+                seg.append("\n")
+                break
+            if line.startswith("/*", idx):
+                in_block_comment = True
+                seg.append(" ")
+                idx += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                seg.append(ch)
+                idx += 1
+                continue
+            if ch == ";":
+                _commit_seg()
                 _flush()
+                idx += 1
+                continue
+            seg.append(ch)
+            idx += 1
+        _commit_seg()
     _flush()
     return hits
 

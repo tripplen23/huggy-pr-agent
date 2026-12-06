@@ -1282,7 +1282,12 @@ def _relative_diag_path(path: str, worktree_root: str) -> str:
     return "" if norm.startswith("../") else norm
 
 
-def _parse_static_diagnostics(raw: str) -> list[tuple[str, int, str]]:
+KNOWN_PATH_REST_RE = re.compile(r"^:(?P<line>\d+)(?::\d+)?\s*(?::\s*|\s+)(?P<msg>.+)$")
+
+
+def _parse_static_diagnostics(
+    raw: str, known_paths: tuple[str, ...] = ()
+) -> list[tuple[str, int, str]]:
     """Parse `path:line[:col]: message`, ruff concise, actionlint/shellcheck gcc, and py_compile output."""
     diags: list[tuple[str, int, str]] = []
     lines = (raw or "").splitlines()
@@ -1298,6 +1303,18 @@ def _parse_static_diagnostics(raw: str) -> list[tuple[str, int, str]]:
                     msg = follow.strip()
                     break
             diags.append((py_m.group("path"), int(py_m.group("line")), msg))
+            continue
+        matched_known = False
+        for kp in known_paths:
+            if kp and line.startswith(f"{kp}:"):
+                rest_m = KNOWN_PATH_REST_RE.match(line[len(kp) :])
+                if rest_m:
+                    msg = (rest_m.group("msg") or "").strip()
+                    if msg and not msg.startswith("//"):
+                        diags.append((kp, int(rest_m.group("line")), msg))
+                    matched_known = True
+                    break
+        if matched_known:
             continue
         m = DIAG_LINE_RE.match(line)
         if not m:
@@ -1388,7 +1405,8 @@ def collect_diff_static_hints(
     adjacent: dict[str, set[int]] = {}
     try:
         hunk_of = post_review.parse_diff_hunks(diff_text or "")
-    except Exception:
+    except Exception as exc:
+        sys.stderr.write(f"[static-hints] could not parse diff hunks: {exc}\n")
         hunk_of = {}
     for path, line in hunk_of:
         if path not in on_disk:
@@ -1418,6 +1436,8 @@ def collect_diff_static_hints(
         except Exception as exc:
             sys.stderr.write(f"[static-hints] {cmd[0]} skipped: {exc}\n")
             return
+        if getattr(proc, "returncode", 0) not in (0, 1):
+            sys.stderr.write(f"[static-hints] {cmd[0]} exited {proc.returncode}; hints may be incomplete\n")
         raw_chunks.append((proc.stdout or "") + "\n" + (proc.stderr or ""))
 
     py_files = sorted(p for p in on_disk if p.endswith(".py"))
@@ -1522,9 +1542,12 @@ def collect_diff_static_hints(
     seen: set[tuple[str, int, str]] = set()
     out_lines: list[str] = []
     used = 0
+    known_diag_paths = tuple(
+        sorted(set(on_disk.keys()) | set(rel_by_abs.keys()), key=len, reverse=True)
+    )
     all_diags = [
         *structured_diags,
-        *(diag for raw in raw_chunks for diag in _parse_static_diagnostics(raw)),
+        *(diag for raw in raw_chunks for diag in _parse_static_diagnostics(raw, known_diag_paths)),
     ]
     for raw_path, line_no, msg in all_diags:
         rel = _diag_path_to_rel(raw_path, worktree_root, rel_by_abs)

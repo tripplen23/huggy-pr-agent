@@ -6375,11 +6375,102 @@ const count = 1;
         )
         self.assertGreater(len(body), 60000)
         degenerate = post_review.truncate_preserving_marker(body, max_chars=60000)
+        self.assertEqual(len( degenerate_lines := degenerate.splitlines() ) >= 1, True)
         self.assertLessEqual(len(degenerate), 60000)
         self.assertTrue(degenerate.startswith("<!-- pi-review sha=abc -->\n"), degenerate)
         self.assertIn("**Verdict:** needs changes", degenerate)
         self.assertNotIn("<details>", degenerate)
         self.assertTrue(degenerate.endswith(post_review.TRUNCATION_NOTE), degenerate)
+
+    def test_v127_sql_semicolons_in_strings_dynamic_exec_and_space_diags(self):
+        """Round-7: semicolons inside SQL literals never split statements, dynamic `EXECUTE`/`PREPARE`
+        operands still report DDL, external tools parse spaced filenames, and `_closing_markup` handles
+        escaped backticks and CommonMark block boundaries."""
+        import io
+        import pathlib
+        import tempfile
+        from unittest import mock
+
+        def sql_diff(path: str, added_lines: list[str]) -> str:
+            body = "".join(f"+{ln}\n" for ln in added_lines)
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{len(added_lines)} @@\n{body}"
+
+        # 1. Semicolons inside `'...'` or MySQL `"..."` string data must never split or trigger DDL.
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff(
+                    "db/seed.sql",
+                    ["INSERT INTO migrations (up) VALUES ('CREATE TABLE t (id int); CREATE INDEX idx ON t (id);');"],
+                )
+            ),
+            [],
+        )
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff("db/audit.sql", ['INSERT INTO ddl_audit (sql) VALUES ("TRUNCATE TABLE events");'])
+            ),
+            [],
+        )
+
+        # 2. Executed dynamic SQL (`EXECUTE '...'` / `PREPARE ... FROM '...'`) still reports destructive DDL.
+        dyn_pg = fetch_pr_context.scan_deterministic_risks(
+            sql_diff("db/0031_cleanup.sql", ["DO $$ BEGIN EXECUTE 'DROP TABLE legacy'; END $$;"])
+        )
+        self.assertEqual(len(dyn_pg), 1, dyn_pg)
+        self.assertIn("DROP TABLE", dyn_pg[0])
+        dyn_my = fetch_pr_context.scan_deterministic_risks(
+            sql_diff("db/0032_prep.sql", ["PREPARE stmt FROM 'DROP TABLE legacy';"])
+        )
+        self.assertEqual(len(dyn_my), 1, dyn_my)
+        self.assertIn("DROP TABLE", dyn_my[0])
+
+        # 3. External linter diagnostics on paths with spaces + nonzero (>1) probe exit warning.
+        spaced_diff = (
+            'diff --git "a/src/bad name.py" "b/src/bad name.py"\n'
+            '--- "a/src/bad name.py"\n'
+            '+++ "b/src/bad name.py"\n'
+            "@@ -0,0 +1,1 @@\n"
+            "+import os\n"
+        )
+
+        class _Exit127Proc:
+            returncode = 127
+            stdout = "src/bad name.py:1:1: F401 unused import os\n"
+            stderr = ""
+
+        old_env = os.environ.copy()
+        try:
+            for k in list(os.environ):
+                if "TOKEN" in k or "KEY" in k or "SECRET" in k or "CREDENTIAL" in k:
+                    os.environ.pop(k, None)
+            with tempfile.TemporaryDirectory() as tmp:
+                wt = pathlib.Path(tmp)
+                (wt / "src").mkdir()
+                (wt / "src" / "bad name.py").write_text("import os\n", encoding="utf-8")
+                stderr_buf = io.StringIO()
+                with mock.patch.object(run_review, "_unprivileged_user_available", return_value=True), mock.patch.object(
+                    sys, "stderr", stderr_buf
+                ):
+                    hints = run_review.collect_diff_static_hints(
+                        spaced_diff,
+                        ["src/bad name.py"],
+                        worktree_root=str(wt),
+                        custom_lint_cmd="ruff check",
+                        runner=lambda cmd, **kw: _Exit127Proc(),
+                    )
+                self.assertIn("- `src/bad name.py:1` F401 unused import os", hints)
+                self.assertIn("exited 127", stderr_buf.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+        # 4. `_closing_markup`: backslash-escaped backticks and list/block boundaries keep real `<details>`.
+        self.assertEqual(post_review._closing_markup(r"Escaped \`<details>\` in prose"), "\n</details>")
+        self.assertEqual(
+            post_review._closing_markup("Use `run()\n- and pass <details> to `caller"),
+            "\n</details>",
+        )
+        self.assertEqual(post_review._closing_markup("Use `foo\n<details>`"), "")
 
 
 if __name__ == "__main__":
