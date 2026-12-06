@@ -1304,10 +1304,11 @@ def _parse_static_diagnostics(
                     break
             diags.append((py_m.group("path"), int(py_m.group("line")), msg))
             continue
+        probe = line[2:] if line.startswith("./") else line
         matched_known = False
         for kp in known_paths:
-            if kp and line.startswith(f"{kp}:"):
-                rest_m = KNOWN_PATH_REST_RE.match(line[len(kp) :])
+            if kp and probe.startswith(f"{kp}:"):
+                rest_m = KNOWN_PATH_REST_RE.match(probe[len(kp) :])
                 if rest_m:
                     msg = (rest_m.group("msg") or "").strip()
                     if msg and not msg.startswith("//"):
@@ -1647,6 +1648,7 @@ def collect_static_hints_step() -> int:
                 hfh.write("")
         except OSError as write_exc:
             sys.stderr.write(f"[static-hints] Could not write {hints_path}: {write_exc}\n")
+            return 1
         return 0
     meta = {}
     try:
@@ -1669,7 +1671,7 @@ def collect_static_hints_step() -> int:
             hfh.write(hints)
     except OSError as exc:
         sys.stderr.write(f"[static-hints] Could not write {hints_path}: {exc}\n")
-        return 0
+        return 1
     print(f"[static-hints] {len(hints.splitlines())} diff-adjacent diagnostic(s) collected.")
     return 0
 

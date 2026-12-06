@@ -1338,7 +1338,8 @@ def _split_top_level_actions(text: str) -> list[str]:
 
 
 DYNAMIC_SQL_EXEC_RE = re.compile(
-    r"\b(?:EXECUTE(?:\s+IMMEDIATE)?|PREPARE\s+[A-Za-z_][A-Za-z0-9_]*\s+FROM)\s*'((?:[^']|'')*)'",
+    r"\b(?:EXECUTE(?:\s+IMMEDIATE)?|PREPARE\s+[A-Za-z_][A-Za-z0-9_]*\s+FROM)\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_.]*\s*\(\s*)?'((?:[^']|'')*)'",
     re.I,
 )
 
@@ -1421,11 +1422,6 @@ def _mask_sql_quoted_bodies(sql_no_comments: str) -> str:
     return "".join(out)
 
 
-def _strip_sql_comments(sql: str) -> str:
-    """Strip SQL comments and mask quoted bodies so string data can neither fake nor excuse DDL."""
-    return _mask_sql_quoted_bodies(_strip_sql_comments_only(sql))
-
-
 def _split_unquoted_sql_statements(sql_no_comments: str) -> list[str]:
     """Split comment-stripped SQL on `;` outside `'...'` / `"..."` quotes."""
     stmts: list[str] = []
@@ -1473,7 +1469,8 @@ def _sql_ddl_hit(sql_text: str, sql_file: bool, _depth: int = 0) -> str:
     destructive_re = DDL_DESTRUCTIVE_SQL_RE if sql_file else DDL_DESTRUCTIVE_CODE_RE
     uncommented = _strip_sql_comments_only(sql_text)[:DDL_SCAN_CHARS]
     for raw_stmt in _split_unquoted_sql_statements(uncommented):
-        flat = " ".join(_mask_sql_quoted_bodies(raw_stmt).split())
+        masked_stmt = _mask_sql_quoted_bodies(raw_stmt)
+        flat = " ".join(masked_stmt.split())
         if not flat:
             continue
         destructive = destructive_re.search(flat)
@@ -1492,8 +1489,12 @@ def _sql_ddl_hit(sql_text: str, sql_file: bool, _depth: int = 0) -> str:
         if index_hit and not DDL_CONCURRENTLY_RE.search(flat):
             return index_hit.group(0)
         if _depth == 0:
+            # Only top-level `EXECUTE`/`PREPARE` runs SQL: the same keyword inside `'...'` or `"..."`
+            # (`VALUES ("EXECUTE 'DROP TABLE x'")`) was masked to `' '` / `'_'` in `masked_stmt`.
             for dyn_m in DYNAMIC_SQL_EXEC_RE.finditer(raw_stmt):
-                dyn_hit = _sql_ddl_hit(dyn_m.group(1).replace("''", "'"), sql_file=True, _depth=1)
+                if not masked_stmt[dyn_m.start() : dyn_m.start() + 7].upper().startswith(("EXECUTE", "PREPARE")):
+                    continue
+                dyn_hit = _sql_ddl_hit(dyn_m.group(1).replace("''", "'"), sql_file=sql_file, _depth=1)
                 if dyn_hit:
                     return dyn_hit
     return ""

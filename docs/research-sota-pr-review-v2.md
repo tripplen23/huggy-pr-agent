@@ -9,10 +9,10 @@ Primary-source review of **Alibaba Open Code Review (`alibaba/open-code-review`)
 Between `v1.7.0` and `v1.13.1`, Huggy already shipped all seven mechanisms from `docs/research-sota-pr-review.md`:
 
 - **Two-phase Finder → Active Verification Judge** (`scripts/run_review.py`, `prompts/judge.md`) with `0–100` scoring (`>=80` inline, `65–79` Nitpicks, `<65` drop) and read-only repo tools (`read,grep,find,ls`).
-- **Trusted base-branch rule pinning** (`scripts/fetch_pr_context.py:277`) reading root/ancestor `AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, `.github/instructions/*.instructions.md` (`applyTo`), and `base:.gitattributes` (`linguist-generated`/`linguist-vendored`).
-- **Two-channel `chill` vs `assertive` output** (`scripts/post_review.py:526`) + line-shift-resilient `<!-- pi id=... -->` fingerprints + content-anchored suggestion relocation + verified GraphQL auto-resolve.
-- **Lead + Wingman blast-radius risk router** (`scripts/run_review.py:169-205`) + `deep` dual-lens passes (`logic` + `security`).
-- **Mini codegraph caller map** (`scripts/fetch_pr_context.py:735-805`) + **Zero-DB Living Memory** (`.github/huggy-learnings.md` + GraphQL mining of `👎` and pushback cues across recent PRs) + **Failed CI CheckRun log excerpts**.
+- **Trusted base-branch rule pinning** (`scripts/fetch_pr_context.py`) reading root/ancestor `AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, `.github/instructions/*.instructions.md` (`applyTo`), and `base:.gitattributes` (`linguist-generated`/`linguist-vendored`).
+- **Two-channel `chill` vs `assertive` output** (`scripts/post_review.py`) + line-shift-resilient `<!-- pi id=... -->` fingerprints + content-anchored suggestion relocation + verified GraphQL auto-resolve.
+- **Lead + Wingman blast-radius risk router** (`scripts/run_review.py`) + `deep` dual-lens passes (`logic` + `security`).
+- **Mini codegraph caller map** (`scripts/fetch_pr_context.py`) + **Zero-DB Living Memory** (`.github/huggy-learnings.md` + GraphQL mining of `👎` and pushback cues across recent PRs) + **Failed CI CheckRun log excerpts**.
 
 ---
 
@@ -65,7 +65,7 @@ All items below preserve **zero Python third-party dependencies** and **strict `
 | **P0.1** | **Version-Aware Language Rules + Framework/Security Precedent Exclusions** (read `go.mod`/`package.json`/`pyproject.toml`/`Cargo.toml` versions; add Anthropic's security precedents & escape clauses) | `scripts/fetch_pr_context.py` (`LANGUAGE_RULES`), `prompts/judge.md` | Cuts framework/version & security false positives immediately at ~0 extra cost |
 | **P0.2** | **Decouple Finder Candidate Cap (`12`) from Publish Cap (`8`) + Enclosing-Function Excerpts & `Evidence:` Anchors for Judge** (plus `thinking=medium` when `High`/security candidates exist) | `prompts/review.md`, `prompts/judge.md`, `scripts/run_review.py` | Prevents dropped FPs from starving real bugs #9–12; gives Judge full function context instead of `±10` lines |
 | **P0.3** | **0-Token Deterministic Risk & Breaking-Change Pre-Scanner** (removed public signatures on `-` lines, destructive/locking SQL DDL, removed config/env defaults) | `scripts/fetch_pr_context.py` | 100% recall on breaking signature/DDL/config removals in `<10ms` |
-| **P0.4** | **Diff-Scoped Static Analyzer / Compiler Hints (`review_lint_cmd` or auto-detected `ruff`/`tsc`/`go vet`/`py_compile`/`actionlint`, no `GH_TOKEN`)** fed as hints to `<pr_context>`, never raw comments | `action.yml`, `scripts/fetch_pr_context.py` | Catches syntax/type bugs even while GitHub Actions CI is still `IN_PROGRESS` |
+| **P0.4** | **Diff-Scoped Static Analyzer / Compiler Hints (`review_lint_cmd` or in-process `compile()` + auto-detected `ruff --isolated`/`actionlint`/`shellcheck`, no `GH_TOKEN`)** fed as hints to `<pr_context>`, never raw comments | `action.yml`, `scripts/run_review.py`, `scripts/fetch_pr_context.py` | Catches syntax/lint bugs even while GitHub Actions CI is still `IN_PROGRESS` |
 | **P1.1** | **Richer Stdlib Codegraph (`ast` for Python + class methods/routes/types) & Referenced Type Definition Injection** | `scripts/fetch_pr_context.py` (`extract_changed_symbols`, `build_downstream_caller_map`) | Catches cross-file method/DTO mismatches missed by the current 5 regexes |
 | **P1.2** | **Git Bugfix/Revert Archaeology on Touched High-Risk Files** (`git log base-tip -n 5 --grep="fix\|revert\|hotfix"`) | `scripts/fetch_pr_context.py` | Surfaces hidden historical invariants; prevents reintroducing fixed bugs |
 | **P1.3** | **Metadata-Only Integer-Index Semantic Bundling** for `>8` file PRs (with deterministic fallback) + **Diff-Order Shuffling** in `deep` mode | `scripts/run_review.py` (`bundle_review_files`) | Keeps cross-directory `api + service + migration + UI` slices in the same bundle |

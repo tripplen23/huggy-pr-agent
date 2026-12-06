@@ -6375,7 +6375,6 @@ const count = 1;
         )
         self.assertGreater(len(body), 60000)
         degenerate = post_review.truncate_preserving_marker(body, max_chars=60000)
-        self.assertEqual(len( degenerate_lines := degenerate.splitlines() ) >= 1, True)
         self.assertLessEqual(len(degenerate), 60000)
         self.assertTrue(degenerate.startswith("<!-- pi-review sha=abc -->\n"), degenerate)
         self.assertIn("**Verdict:** needs changes", degenerate)
@@ -6411,20 +6410,32 @@ const count = 1;
             ),
             [],
         )
+        self.assertEqual(
+            fetch_pr_context.scan_deterministic_risks(
+                sql_diff("db/log.sql", ["INSERT INTO log (msg) VALUES (\"EXECUTE 'DROP TABLE legacy'\");"])
+            ),
+            [],
+        )
 
-        # 2. Executed dynamic SQL (`EXECUTE '...'` / `PREPARE ... FROM '...'`) still reports destructive DDL.
+        # 2. Executed dynamic SQL (`EXECUTE '...'` / `EXECUTE format(...)` / `PREPARE ... FROM '...'`) reports DDL.
         dyn_pg = fetch_pr_context.scan_deterministic_risks(
             sql_diff("db/0031_cleanup.sql", ["DO $$ BEGIN EXECUTE 'DROP TABLE legacy'; END $$;"])
         )
         self.assertEqual(len(dyn_pg), 1, dyn_pg)
         self.assertIn("DROP TABLE", dyn_pg[0])
+        dyn_fmt = fetch_pr_context.scan_deterministic_risks(
+            sql_diff("db/0031b_fmt.sql", ["DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'legacy'); END $$;"])
+        )
+        self.assertEqual(len(dyn_fmt), 1, dyn_fmt)
+        self.assertIn("DROP TABLE", dyn_fmt[0])
         dyn_my = fetch_pr_context.scan_deterministic_risks(
             sql_diff("db/0032_prep.sql", ["PREPARE stmt FROM 'DROP TABLE legacy';"])
         )
         self.assertEqual(len(dyn_my), 1, dyn_my)
         self.assertIn("DROP TABLE", dyn_my[0])
 
-        # 3. External linter diagnostics on paths with spaces + nonzero (>1) probe exit warning.
+        # 3. External linter diagnostics on paths with spaces (including `./` prefix) + nonzero (>1) exit warning,
+        #    and `collect_static_hints_step` returns nonzero (`1`) when `static-hints.md` cannot be written.
         spaced_diff = (
             'diff --git "a/src/bad name.py" "b/src/bad name.py"\n'
             '--- "a/src/bad name.py"\n'
@@ -6435,34 +6446,33 @@ const count = 1;
 
         class _Exit127Proc:
             returncode = 127
-            stdout = "src/bad name.py:1:1: F401 unused import os\n"
+            stdout = "./src/bad name.py:1:1: F401 unused import os\n"
             stderr = ""
 
-        old_env = os.environ.copy()
-        try:
-            for k in list(os.environ):
-                if "TOKEN" in k or "KEY" in k or "SECRET" in k or "CREDENTIAL" in k:
-                    os.environ.pop(k, None)
-            with tempfile.TemporaryDirectory() as tmp:
-                wt = pathlib.Path(tmp)
-                (wt / "src").mkdir()
-                (wt / "src" / "bad name.py").write_text("import os\n", encoding="utf-8")
-                stderr_buf = io.StringIO()
-                with mock.patch.object(run_review, "_unprivileged_user_available", return_value=True), mock.patch.object(
-                    sys, "stderr", stderr_buf
-                ):
-                    hints = run_review.collect_diff_static_hints(
-                        spaced_diff,
-                        ["src/bad name.py"],
-                        worktree_root=str(wt),
-                        custom_lint_cmd="ruff check",
-                        runner=lambda cmd, **kw: _Exit127Proc(),
-                    )
-                self.assertIn("- `src/bad name.py:1` F401 unused import os", hints)
-                self.assertIn("exited 127", stderr_buf.getvalue())
-        finally:
-            os.environ.clear()
-            os.environ.update(old_env)
+        with credential_free_env(), tempfile.TemporaryDirectory() as tmp:
+            wt = pathlib.Path(tmp)
+            (wt / "src").mkdir()
+            (wt / "src" / "bad name.py").write_text("import os\n", encoding="utf-8")
+            stderr_buf = io.StringIO()
+            with mock.patch.object(run_review, "_unprivileged_user_available", return_value=True), mock.patch.object(
+                sys, "stderr", stderr_buf
+            ):
+                hints = run_review.collect_diff_static_hints(
+                    spaced_diff,
+                    ["src/bad name.py"],
+                    worktree_root=str(wt),
+                    custom_lint_cmd="ruff check",
+                    runner=lambda cmd, **kw: _Exit127Proc(),
+                )
+            self.assertIn("- `src/bad name.py:1` F401 unused import os", hints)
+            self.assertIn("exited 127", stderr_buf.getvalue())
+
+            unwritable_parent = wt / "not-a-dir"
+            unwritable_parent.write_text("file", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"RUNNER_TEMP": str(unwritable_parent)}), mock.patch.object(
+                sys, "stderr", io.StringIO()
+            ):
+                self.assertEqual(run_review.collect_static_hints_step(), 1)
 
         # 4. `_closing_markup`: backslash-escaped backticks and list/block boundaries keep real `<details>`.
         self.assertEqual(post_review._closing_markup(r"Escaped \`<details>\` in prose"), "\n</details>")
