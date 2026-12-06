@@ -141,7 +141,8 @@ def load_tasks_or_default(temp: str) -> list[dict]:
     tasks_path = os.path.join(temp, "fix-tasks.json")
     if os.path.isfile(tasks_path):
         try:
-            loaded = json.loads(open(tasks_path, encoding="utf-8").read())
+            with open(tasks_path, encoding="utf-8") as tfh:
+                loaded = json.loads(tfh.read())
             if isinstance(loaded, list) and loaded:
                 return loaded
         except Exception:

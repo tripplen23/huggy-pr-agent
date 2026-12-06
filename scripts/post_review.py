@@ -166,6 +166,180 @@ def compute_finding_fingerprint(path: str, rest: str, body_text: str) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
 
 
+TRUNCATION_NOTE = "\n\n*(…review summary truncated to fit GitHub comment limit)*"
+# GFM fence: 0-3 leading spaces, >= 3 backticks/tildes, then the info string.
+FENCE_LINE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+# The closing `>` is required, so a body cut mid-tag (`<details class="x`) is never counted as an open
+# block that needs a synthetic closer.
+DETAILS_OPEN_RE = re.compile(r"<details(?:\s[^>]*)?>", re.IGNORECASE)
+DETAILS_CLOSE_RE = re.compile(r"</details>", re.IGNORECASE)
+
+
+def _unclosed_fence(clipped: str) -> tuple[int, str, int, str] | None:
+    """Return `(line_index, fence_char, fence_len, info)` for the fence left open by `clipped`, else None.
+
+    GFM semantics: a fence opens on a line with 0-3 leading spaces followed by >= 3 backticks (with no
+    backtick in the info string) or >= 3 tildes, and closes only on a line with 0-3 leading spaces, the
+    same character, at least the same length, and nothing but optional whitespace after the run.
+    """
+    open_fence: tuple[int, str, int, str] | None = None
+    for idx, line in enumerate(clipped.splitlines()):
+        m = FENCE_LINE_RE.match(line)
+        if open_fence is None:
+            if not m:
+                continue
+            run, info = m.group(2), m.group(3)
+            if run[0] == "`" and "`" in info:
+                continue
+            open_fence = (idx, run[0], len(run), info.strip())
+        elif m and m.group(2)[0] == open_fence[1] and len(m.group(2)) >= open_fence[2] and not m.group(3).strip():
+            open_fence = None
+    return open_fence
+
+
+def _disarm_unclosed_suggestion(clipped: str) -> str:
+    """Strip the info string of an unclosed ` ```suggestion ` fence so a cut half-replacement can never
+    render as a 1-click GitHub commit button. Earlier, properly closed `suggestion` blocks stay intact."""
+    fence = _unclosed_fence(clipped)
+    if not fence or not fence[3].lower().startswith("suggestion"):
+        return clipped
+    idx, fence_char, fence_len, _ = fence
+    lines = clipped.splitlines(keepends=True)
+    if idx >= len(lines):
+        return clipped
+    line = lines[idx]
+    indent = line[: len(line) - len(line.lstrip(" "))]
+    newline = "\n" if line.endswith("\n") else ""
+    lines[idx] = indent + fence_char * fence_len + newline
+    return "".join(lines)
+
+
+def _closing_markup(clipped: str) -> str:
+    """Return the exact markup needed to re-close fences/`<details>` blocks left open by `clipped`."""
+    closer = ""
+    fence = _unclosed_fence(clipped)
+    if fence:
+        closer += f"\n{fence[1] * fence[2]}"
+    # `<details>` tags are only counted outside code fences and outside inline backtick spans: a finding
+    # that quotes `` `<details>` `` inside a fenced sample must not produce phantom closers.
+    open_details = 0
+    open_fence: tuple[str, int] | None = None
+    para: list[str] = []
+    block_start_re = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]|\d{1,9}[.)][ \t]|>)")
+
+    def flush_para() -> None:
+        """Count `<details>` tags in one buffered paragraph of consecutive non-fence, non-blank lines."""
+        nonlocal open_details
+        if not para:
+            return
+        text = "\n".join(para)
+        para.clear()
+        # A CommonMark code span may legally cross line breaks, while backslash-escaped backticks (`\``)
+        # stay literal text and cannot open or close a span.
+        plain = re.sub(
+            r"(?<!\\)((?:\\\\)*)(`+)(?!`)[\s\S]*?(?<!\\)(?<!`)(?:\\\\)*\2(?!`)",
+            r"\1",
+            text,
+        )
+        open_details += len(DETAILS_OPEN_RE.findall(plain)) - len(DETAILS_CLOSE_RE.findall(plain))
+
+    for line in clipped.splitlines():
+        m = FENCE_LINE_RE.match(line)
+        if open_fence is not None:
+            if (
+                m
+                and m.group(2)[0] == open_fence[0]
+                and len(m.group(2)) >= open_fence[1]
+                and not m.group(3).strip()
+            ):
+                open_fence = None
+            continue
+        if m:
+            run, info = m.group(2), m.group(3)
+            if not (run[0] == "`" and "`" in info):
+                flush_para()
+                open_fence = (run[0], len(run))
+                continue
+        if not line.strip():
+            # A blank line ends the paragraph: an unclosed span never survives a paragraph break.
+            flush_para()
+            continue
+        if block_start_re.match(line):
+            flush_para()
+        para.append(line)
+    flush_para()
+    open_details = max(0, open_details)
+    return closer + "\n</details>" * open_details
+
+
+def _safe_header_prefix(rest: str, limit: int) -> str:
+    """Return the leading plain header lines of `rest` that fit within `limit` characters.
+
+    Stops before the first `<details>` tag or fence line (either would need synthetic closing markup) and
+    is hard-bounded by `limit`, so a leading `**Verdict:** …` line survives even a pathological budget
+    that thousands of open `<details>` blocks would otherwise consume. Blank lines inside the header
+    block are kept — the standard `## Review by Huggy` layout separates the verdict from the heading with
+    one, and stopping at it would drop the very line this helper exists to preserve — while leading blank
+    lines are skipped.
+    """
+    if limit <= 0:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for line in rest.splitlines(keepends=True):
+        if FENCE_LINE_RE.match(line.rstrip("\r\n")) or "<details" in line.lower():
+            break
+        if not line.strip() and not kept:
+            continue  # leading blank lines are never header content
+        if used + len(line) > limit:
+            break
+        kept.append(line)
+        used += len(line)
+    return "".join(kept)
+
+
+def truncate_preserving_marker(body: str, max_chars: int = 60000) -> str:
+    """Truncate an oversized comment body without ever corrupting its leading HTML dedup marker.
+
+    The first line (`<!-- pi-review ... -->` or `<!-- pi id=... -->`) is how later runs find and
+    update the same comment, so it is always preserved verbatim. Any code fence or `<details>` block
+    left open by the cut is closed again (nested blocks included) so the truncated body cannot
+    swallow the rest of the rendered thread, and the result never exceeds `max_chars`.
+    """
+    if max_chars <= 0:
+        return ""
+    if len(body) <= max_chars:
+        return body
+    first_line, sep, remainder = body.partition("\n")
+    if first_line.startswith(MARKER_PREFIX) or COMMENT_MARKER_RE.match(first_line):
+        head, rest = first_line + sep, remainder
+    else:
+        head, rest = "", body
+    budget = max_chars - len(head)
+    if budget <= len(TRUNCATION_NOTE):
+        return head[:max_chars]
+    keep = budget - len(TRUNCATION_NOTE)
+    # Narrow the slice until the closers it needs still fit: a smaller slice can drop the very fence
+    # or tag that required closing, so iterate until the closer set is stable (no fixed pass cap — a
+    # deeply nested block needs one pass per dropped block before the closers fit).
+    while keep > 0:
+        new_keep = budget - len(TRUNCATION_NOTE) - len(_closing_markup(rest[:keep]))
+        if new_keep >= keep:
+            break
+        keep = new_keep
+    if keep <= 0:
+        # Degenerate budget (pathological thousands of open `<details>` exceeding it): truncating `body`
+        # directly would leak raw (unclosed `<details>`, live ```suggestion) markup from `rest`, so keep
+        # only the marker, the plain header lines that fit, and the note.
+        return head + _safe_header_prefix(rest, budget - len(TRUNCATION_NOTE)) + TRUNCATION_NOTE
+    clipped = _disarm_unclosed_suggestion(rest[:keep])
+    closer = _closing_markup(clipped)
+    result = head + clipped + closer + TRUNCATION_NOTE
+    if len(result) > max_chars:  # defensive: keep the hard cap without ever clipping `head`
+        return head + TRUNCATION_NOTE
+    return result
+
+
 def finalize_inline_comment(finding: dict, disarmed: bool = False) -> str:
     """Build final inline comment body, appending a collapsible `Prompt for AI Agents` when no 1-click suggestion exists."""
     comment_body = disarm_suggestion(finding["comment"]) if disarmed else finding["comment"]
@@ -190,7 +364,7 @@ def finalize_inline_comment(finding: dict, disarmed: bool = False) -> str:
             "</details>"
         )
         comment_body = comment_body.rstrip() + agent_block
-    return comment_body
+    return truncate_preserving_marker(comment_body, 60000)
 
 
 def should_autoresolve_thread(thread_node: dict, is_partial_coverage: bool = False) -> bool:
@@ -629,7 +803,8 @@ def main() -> int:
     with open(review_md_path, encoding="utf-8") as rfh:
         raw_text = rfh.read()
     cleaned_text, new_pr_desc = extract_pr_description(raw_text)
-    diff_text = open(f"{temp}/diff.patch", encoding="utf-8", errors="replace").read()
+    with open(os.path.join(temp, "diff.patch"), encoding="utf-8", errors="replace") as dfh:
+        diff_text = dfh.read()
     hunk_of = parse_diff_hunks(diff_text)
     try:
         verdict_line, intro_lines, findings = parse_review_markdown(cleaned_text, hunk_of)
@@ -782,7 +957,10 @@ def main() -> int:
         if skipped_existing:
             notes.append(f"{skipped_existing} open finding(s) on the diff from an earlier push.")
         if resolved_count:
-            notes.append(f"{resolved_count} addressed thread(s) resolved.")
+            if head_sha:
+                notes.append(f"{resolved_count} addressed thread(s) resolved in `{head_sha[:7]}`.")
+            else:
+                notes.append(f"{resolved_count} addressed thread(s) resolved.")
         if updated_desc:
             notes.append("Updated the PR description to match the current diff.")
         if notes:
@@ -800,7 +978,7 @@ def main() -> int:
     if fallback:
         body_parts += ["", "### Findings outside the diff hunks", "", "\n\n".join(fallback)]
 
-    sticky_body = "\n".join(body_parts)[:60000]
+    sticky_body = truncate_preserving_marker("\n".join(body_parts), 60000)
     issues_url = f"https://api.github.com/repos/{repo}/issues"
     comments = api("GET", f"{issues_url}/{pr}/comments?per_page=100") or []
     existing_id = next((c["id"] for c in comments if (c.get("body") or "").startswith(MARKER_PREFIX)), None)
